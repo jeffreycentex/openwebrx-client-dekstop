@@ -341,12 +341,30 @@ def parse_handshake_reply(text: str) -> dict[str, str] | None:
 
 
 def parse_dv_metadata(data: dict[str, Any]) -> DvMetadata | None:
-    """Normalize an OpenWebRX+ `metadata` payload for DMR/YSF/DSTAR/M17/RDS."""
+    """Normalize an OpenWebRX+ `metadata` payload for DMR/YSF/DSTAR/M17/HDR/RDS."""
     if not isinstance(data, dict):
         return None
-    proto = str(data.get("protocol", "")).upper()
+    proto = str(data.get("protocol") or data.get("mode") or "").upper()
     if not proto:
         return None
+
+    if proto == "HDR":
+        station = str(data.get("station") or "")
+        artist = str(data.get("artist") or "")
+        title = str(data.get("title") or "")
+        msg = str(data.get("alert") or data.get("message") or data.get("slogan") or "")
+        genre = str(data.get("genre") or "")
+        program = int(data["program"]) if isinstance(data.get("program"), int) else None
+        return DvMetadata(
+            protocol="HDR",
+            active=bool(station or title or artist or msg),
+            slot=program,
+            source=station,
+            target=artist,
+            alias=title or msg,
+            mode=genre,
+            raw=dict(data),
+        )
 
     lat = float(data["lat"]) if isinstance(data.get("lat"), (int, float)) else None
     lon = float(data["lon"]) if isinstance(data.get("lon"), (int, float)) else None

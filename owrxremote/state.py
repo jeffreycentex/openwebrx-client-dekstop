@@ -23,6 +23,7 @@ ANALOG_MODES: dict[str, str] = {
     "NFM": "nfm",
     "WFM": "wfm",
     "BCFM": "bcfm",
+    "HDR": "hdr",
 }
 
 # Digital voice modes decoded server-side by OpenWebRX+ (enabled dynamically
@@ -54,6 +55,10 @@ MODE_ALIASES: dict[str, str] = {
     "CWR": "CW",
     "D-STAR": "DSTAR",
     "C4FM": "YSF",
+    "HD": "HDR",
+    "HDRADIO": "HDR",
+    "HD RADIO": "HDR",
+    "NRSC5": "HDR",
 }
 
 # Default (low_cut, high_cut) in Hz matching luarvique/openwebrx owrx/modes.py.
@@ -66,14 +71,15 @@ DEFAULT_BANDPASS: dict[str, tuple[int, int]] = {
     "NFM": (-4000, 4000),
     "WFM": (-75000, 75000),
     "BCFM": (-75000, 75000),
+    "HDR": (-200000, 200000),
     "DMR": (-6250, 6250),
     "YSF": (-6250, 6250),
     "DSTAR": (-3250, 3250),
     "M17": (-6250, 6250),
 }
 
-HD_AUDIO_MODES: frozenset[str] = frozenset({"WFM", "BCFM"})
-STEREO_AUDIO_MODES: frozenset[str] = frozenset({"BCFM"})
+HD_AUDIO_MODES: frozenset[str] = frozenset({"WFM", "BCFM", "HDR"})
+STEREO_AUDIO_MODES: frozenset[str] = frozenset({"BCFM", "HDR"})
 SQUELCH_DISABLED_DB: float = -150.0
 
 # SDRPlay RSP devices span ~1 kHz to 2 GHz.
@@ -281,6 +287,7 @@ class TuneState:
     squelch_level: float = SQUELCH_DISABLED_DB
     profile_id: str = ""
     dmr_filter: int = 3                   # bit 0 = TS1, bit 1 = TS2 (3 = both)
+    audio_service_id: int = 0             # HD Radio / DAB program selector (0 = HD1)
     secondary_mod: str = ""               # e.g. 'packet' for server-side APRS/Packet
 
     @property

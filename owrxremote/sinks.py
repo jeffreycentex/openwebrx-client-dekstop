@@ -228,6 +228,7 @@ class SoundCardSink:
     BLOCK_SECONDS = 0.02
     DEVICE_LATENCY = 0.12
     FADE_SECONDS = 0.005
+    FLUSH_IDLE_SECONDS = 0.18
     LIMIT_KNEE = 0.9
 
     def __init__(self, device_key, gain=1.0):
@@ -244,6 +245,7 @@ class SoundCardSink:
         self._fill_ema = 0.0
         self._integ = 0.0
         self._t_in = 0.0
+        self._last_write_t = 0.0
         self._late_min = collections.deque()
         self._clock = time.monotonic
         self.underruns = 0
@@ -275,6 +277,7 @@ class SoundCardSink:
         self._fill_ema = 0.0
         self._integ = 0.0
         self._t_in = 0.0
+        self._last_write_t = 0.0
         self._late_min.clear()
         self._fade = np.linspace(0.0, 1.0, max(2, int(out_rate * self.FADE_SECONDS)), dtype=np.float32)
         self._fade_in = True
@@ -301,6 +304,7 @@ class SoundCardSink:
     def write(self, samples):
         if self._stream is None:
             return
+        self._last_write_t = self._clock()
         x = samples.astype(np.float32) * (self.gain / 32768.0)
         rate = self._out_rate
         target = self.TARGET_LATENCY * rate
@@ -373,6 +377,15 @@ class SoundCardSink:
 
     def _callback(self, outdata, frames, time_info, status):
         mono = np.zeros(frames, dtype=np.float32)
+        if (
+            not self._primed
+            and self._ring is not None
+            and len(self._ring) > 0
+            and (self._clock() - self._last_write_t) >= self.FLUSH_IDLE_SECONDS
+        ):
+            # Short transmission ended before reaching TARGET_LATENCY: flush what is buffered.
+            self._primed = True
+            self._fade_in = True
         if self._primed:
             got = self._ring.pull(mono)
             if self._fade_in:

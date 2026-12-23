@@ -15,12 +15,12 @@
 - [ ] Optional squelch-driven memory/bookmark scanner across presets in the active profile.
 
 ### Audio & DSP
-- [ ] Stereo playback option for `BCFM` (`0x06` HD stereo stream) instead of mono downmix.
+- [ ] Stereo playback option for `BCFM` / `HDR` (`0x06` HD stereo stream) instead of mono downmix.
 - [ ] Add server-side AGC / waterfall colormap selector (Viridis, Plasma, Inferno, Classic OpenWebRX).
 
 ### Packaging & Platform
+- [x] Add Catppuccin Mocha screenshots to `docs/images/` and embed them in `README.md`.
 - [ ] macOS universal2 or separate `macos-x64` build if Intel Macs are needed.
-- [ ] Add screenshots to `docs/images/` and embed them in `README.md`.
 - [ ] Signed/notarized macOS and Windows release builds.
 
 ### Companion Client

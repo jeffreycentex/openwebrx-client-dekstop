@@ -92,6 +92,32 @@ class GuiSmokeTests(unittest.TestCase):
                 self.assertTrue(window._mode_buttons["CW"].isChecked())
                 self.assertEqual(window._bw_spin.value(), 200)
 
+                # HD Radio (HDR) mode button and subchannel program selector work.
+                window._mode_buttons["HDR"].click()
+                self.app.processEvents()
+                self.assertEqual(window.service.radio.tune.mode, "HDR")
+                self.assertTrue(window._mode_buttons["HDR"].isChecked())
+                self.assertFalse(window._dv_box.isHidden())
+                self.assertEqual(window._dv_box.title(), "HD Radio")
+                window._hdr_prog_combo.setCurrentIndex(1)
+                self.app.processEvents()
+                self.assertEqual(window.service.radio.tune.audio_service_id, 1)
+
+                from owrxremote.protocol import parse_dv_metadata
+                hdr_meta = parse_dv_metadata({
+                    "mode": "HDR",
+                    "program": 0,
+                    "station": "KONO",
+                    "title": "Business 860",
+                    "artist": "Business News",
+                    "audio_services": [{"id": 0, "name": "None"}, {"id": 1, "name": "News"}],
+                })
+                window._handle_event("dv_metadata", hdr_meta)
+                self.assertEqual(window._hdr_prog_combo.itemText(0), "HD1")
+                self.assertEqual(window._hdr_prog_combo.itemText(1), "HD2 - News")
+                self.assertIn("HD1", window._dv_info_lbl.text())
+                self.assertIn("KONO", window._dv_info_lbl.text())
+
                 # Connected state pill updates to blue CONNECTED.
                 window._handle_event("state", ("connected", ""))
                 self.assertEqual(window._state_badge.text(), "CONNECTED")
@@ -106,15 +132,22 @@ class GuiSmokeTests(unittest.TestCase):
                 window.theme_actions["light"].trigger()
                 self.assertGreater(self.app.palette().color(QPalette.Window).lightness(), 230)
 
-                # Quick-tune presets support up to 20 buttons, optional mode, and import/export.
+                # Quick-tune presets support up to 30 buttons (5x6), preloaded NOAA/FRS/GMRS, and import/export.
                 self.assertTrue(window._quick_tune_box.isHidden())
+                window.reset_presets_action.trigger()
+                self.assertEqual(sum(not b.isHidden() for b in window._quick_tune_buttons), 29)
+                self.assertEqual(window._quick_tune_buttons[0].text(), "WX1")
+                self.assertEqual(window._quick_tune_buttons[6].text(), "WX7")
+                self.assertEqual(window._quick_tune_buttons[7].text(), "FRS/GMRS 1")
+                self.assertEqual(window._quick_tune_buttons[28].text(), "GMRS 22")
+
                 presets = Path(directory) / "quicktune.txt"
                 presets.write_text(
-                    "# Presets\nInvalid, inf\nA long preset name, 7.101125\n" + "Other, 7.074\n" * 21,
+                    "# Presets\nInvalid, inf\nA long preset name, 7.101125\n" + "Other, 7.074\n" * 31,
                     encoding="utf-8",
                 )
                 window._tick()
-                self.assertEqual(sum(not b.isHidden() for b in window._quick_tune_buttons), 20)
+                self.assertEqual(sum(not b.isHidden() for b in window._quick_tune_buttons), 30)
                 self.assertEqual(window._quick_tune_buttons[0].text(), "A long pre")
 
                 window._quick_tune_buttons[0].click()

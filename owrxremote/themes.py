@@ -100,6 +100,7 @@ def stylesheet(theme):
         QPushButton { background: %(button)s; color: %(text)s;
                       border: 1px solid %(btn_border)s; border-radius: 4px;
                       min-height: 22px; padding: 2px 9px; }
+        QPushButton#modeButton { padding: 2px 6px; }
         QPushButton:hover { background: %(btn_hover)s; border-color: %(accent)s; }
         QPushButton:pressed { background: %(btn_pressed)s; }
         QToolButton#levelsButton { background: %(button)s; color: %(text)s;

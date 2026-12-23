@@ -15,30 +15,58 @@ Icom Remote Next, backed by a shared wire protocol specification
 ([docs/protocol/OWRX_PROTOCOL.md](docs/protocol/OWRX_PROTOCOL.md)) so a future
 Swift/SwiftUI iOS client (`OwrxKit`) can share the exact same transport contract.
 
+<p align="center">
+  <img src="docs/images/main-window.png" alt="OpenWebRX+ Remote — Listen tab (Catppuccin Mocha theme)" width="680">
+</p>
+
 ---
 
 ## Features
 
-- **Analog & CW Demodulation:** `AM`, `SAM`, `LSB`, `USB`, `CW`, `NFM`, `WFM`, and `BCFM` with automatic 12 kHz standard ↔ 48 kHz HD mono/stereo audio stream handling and separate IMA-ADPCM decoders per stream.
+- **Analog, CW & HD Radio Demodulation:** `AM`, `SAM`, `LSB`, `USB`, `CW`, `NFM`, `WFM`, `BCFM`, and **`HDR` (HD Radio / NRSC-5)** with automatic 12 kHz standard ↔ 48 kHz HD mono/stereo audio handling and separate IMA-ADPCM decoders per stream.
+  - In **`HDR`** mode, displays live station/title/artist metadata and a subchannel selector (`HD1`, `HD2`, `HD3`, …) when the server has `nrsc5` installed.
 - **Tuning & Frequency Controls:**
   - Large bold MHz readout flanked by auto-repeat `−` / `+` step buttons.
   - Tuning steps from `10 Hz` through `50 kHz`, plus FM broadcast and band-scanning steps (`0.1 MHz`, `0.2 MHz`, `1 MHz`).
-  - Checkable mode push buttons with high-contrast accent borders and automatic default passband selection per mode.
+  - Checkable mode push buttons with high-contrast 2 px accent borders and automatic default passband selection per mode.
   - Squelch slider with **Auto** squelch (`smeter + margin`) matching OpenWebRX+'s web UI.
-- **Quick-Tune Presets:** Up to 20 quick-tune buttons (`Name, freq_mhz[, mode]`) managed via the **Presets** menu (**Edit presets…** table dialog, **Import presets…**, **Export presets…**).
-- **Server-Decoded Digital Voice:** Automatically exposes `DMR`, `YSF`, `D-Star`, and `M17` mode buttons when advertised by the server, displaying live callsign, talkgroup, alias, and DMR timeslot (`TS1`/`TS2`) activity plus a **DV Log** tab with CSV export—no local AMBE hardware required.
+- **Dedicated Presets Tab:** Up to **30** quick-tune buttons (**5 rows of 6**) preloaded out of the box with all **7 NOAA NWS Weather Radio** channels (`WX1`–`WX7`) and **22 FRS/GMRS** channels, managed via the **Presets** tab or **Presets** menu (**Edit presets…** table dialog, **Import…**, **Export…**, **Reset to NOAA / FRS / GMRS**).
+- **Server-Decoded Digital Voice:** Automatically shows a **Digital** mode row (`DMR`, `YSF`, `DSTAR`, `M17`) when advertised by the server, displaying live callsign, talkgroup, alias, and DMR timeslot (`TS1`/`TS2`) activity plus a **DV Log** tab with CSV export—no local AMBE hardware required.
 - **Server-Side Packet / APRS:** One-click `APRS` button enables OpenWebRX+'s Packet/APRS secondary demodulator and logs decoded stations, paths, coordinates, and weather reports in the **Packet** tab with CSV export.
-- **SDR Multi-Profile Tuning:** Live profile switcher and automatic profile switching when tuning across bands, rate-limited to respect OpenWebRX+'s bot-ban guard (`robotAlert`).
+- **Resilient Multi-Profile Connection:**
+  - Live profile switcher and automatic cross-band profile switching that waits for both `config` frames (`center_freq` included) before sending `offset_freq`.
+  - Tracks OpenWebRX+'s `robotAlert` penalty score so rapid profile switches cannot trigger the 12-hour IP ban.
+  - Preserves your tuned frequency, mode, squelch, and server NR across reconnects, detects dead connections after 15 s of silence, and reconnects with exponential backoff (`1s → 2s → 4s … → 30s`).
 - **Interactive Waterfall:** Single-socket peak-preserving waterfall (`0x01`) with click-to-tune, scroll-wheel zoom, drag pan, auto levels, profile span readout, and server bookmark markers.
 - **Dual Audio Outputs & Recording:**
-  - Simultaneous playback to two output devices (e.g., speakers + virtual audio cable) with clock-drift compensation and 500 ms jitter buffer tuned for OpenWebRX+ ADPCM frames.
+  - Simultaneous playback to two output devices (e.g., virtual audio cable + speakers) with clock-drift compensation, 500 ms jitter buffer tuned for OpenWebRX+ ADPCM frames, and idle-flush so short transmissions play in full.
   - WAV (1 GiB rotation, automatic part split on 12 kHz ↔ 48 kHz transitions) and M4A/MP4 recording (via PyAV).
 - **Local & Server DSP:** Server-side Noise Reduction plus local SciPy audio bandpass and manual notch filters.
-- **Themes & Accessibility:** 10 built-in light/dark colorblind-safe themes plus `System` (follows OS light/dark mode) in the **Theme** menu, and an uppercase colorblind-safe connection status pill.
+- **Themes & Accessibility:** 10 built-in light/dark colorblind-safe themes (screenshots shown in **Catppuccin Mocha**) plus `System` (follows OS light/dark mode) in the **Theme** menu, and an uppercase colorblind-safe connection status pill.
 - **Automation & Headless Mode:**
   - Hamlib NET `rigctld` server (`127.0.0.1:4532`, model 2).
   - Local HTTP/JSON API (`/api/v1` on `127.0.0.1:7373`, bearer token required on non-loopback binds).
   - `ctl` CLI subcommand and `--headless` mode (never imports PySide6).
+
+---
+
+## Screenshots (Catppuccin Mocha)
+
+| Presets Tab (NOAA NWS + FRS/GMRS) | Audio & Dual Output Tab |
+|---|---|
+| ![Presets tab](docs/images/presets-tab.png) | ![Audio tab](docs/images/audio-tab.png) |
+
+| DSP Tab | Automation Tab |
+|---|---|
+| ![DSP tab](docs/images/dsp-tab.png) | ![Automation tab](docs/images/automation-tab.png) |
+
+---
+
+## Virtual Audio Cables
+
+OpenWebRX+ Remote can feed two audio devices at once (**Play to** and **Also play to** on the **Audio** tab)—for example, sending receiver audio into a virtual audio cable for external decoders (WSJT-X, fldigi, JS8Call, Direwolf, etc.) while monitoring simultaneously on your speakers or headphones.
+
+For step-by-step setup instructions on **macOS (BlackHole)**, **Windows (VB-Cable)**, and **Linux (PipeWire / PulseAudio)**, see the **[Virtual Audio Cable Guide](https://jeffreyrandow.org/docs/virtual-audio/)**.
 
 ---
 

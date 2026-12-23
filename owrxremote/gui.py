@@ -80,22 +80,56 @@ from .waterfall_view import WaterfallWidget
 
 log = logging.getLogger(__name__)
 
-DEFAULT_WINDOW_SIZE = (680, 680)
+DEFAULT_WINDOW_SIZE = (720, 720)
 STEPS_HZ = [10, 100, 500, 1000, 5000, 6250, 12500, 25000, 50000, 100000, 200000, 1000000]
 MAX_HISTORY = 15
-MAX_PRESETS = 20
+MAX_PRESETS = 30
+PRESET_COLUMNS = 6
 MAX_PRESET_FILE_BYTES = 16384
 MAX_LOG_LINES = 2000
 
 PRESET_HEADER = (
     '# OpenWebRX+ Remote quick-tune buttons: one per line:\n'
     '#   name, frequency in MHz[, mode]\n'
-    '# Up to 20 buttons; names up to 10 characters. Lines starting with # are ignored.\n'
+    '# Up to 30 buttons (5 rows of 6); names up to 10 characters. Lines starting with # are ignored.\n'
     '# Saved changes show up in the running app. Delete this file to hide the buttons.\n'
-    '# 40m FT8, 7.074, USB\n'
-    '# 2m Call, 146.520, NFM\n'
-    '# 70cm Call, 446.000, NFM\n'
 )
+
+DEFAULT_PRESETS: list[tuple[str, float, str]] = [
+    # NOAA NWS Weather Radio (7 channels)
+    ("WX1", 162.400, "NFM"),
+    ("WX2", 162.425, "NFM"),
+    ("WX3", 162.450, "NFM"),
+    ("WX4", 162.475, "NFM"),
+    ("WX5", 162.500, "NFM"),
+    ("WX6", 162.525, "NFM"),
+    ("WX7", 162.550, "NFM"),
+    # FRS / GMRS shared channels 1-7
+    ("FRS/GMRS 1", 462.5625, "NFM"),
+    ("FRS/GMRS 2", 462.5875, "NFM"),
+    ("FRS/GMRS 3", 462.6125, "NFM"),
+    ("FRS/GMRS 4", 462.6375, "NFM"),
+    ("FRS/GMRS 5", 462.6625, "NFM"),
+    ("FRS/GMRS 6", 462.6875, "NFM"),
+    ("FRS/GMRS 7", 462.7125, "NFM"),
+    # FRS channels 8-14
+    ("FRS 8", 467.5625, "NFM"),
+    ("FRS 9", 467.5875, "NFM"),
+    ("FRS 10", 467.6125, "NFM"),
+    ("FRS 11", 467.6375, "NFM"),
+    ("FRS 12", 467.6625, "NFM"),
+    ("FRS 13", 467.6875, "NFM"),
+    ("FRS 14", 467.7125, "NFM"),
+    # FRS / GMRS channels 15-22
+    ("GMRS 15", 462.550, "NFM"),
+    ("GMRS 16", 462.575, "NFM"),
+    ("GMRS 17", 462.600, "NFM"),
+    ("GMRS 18", 462.625, "NFM"),
+    ("GMRS 19", 462.650, "NFM"),
+    ("GMRS 20", 462.675, "NFM"),
+    ("GMRS 21", 462.700, "NFM"),
+    ("GMRS 22", 462.725, "NFM"),
+]
 
 
 class _EventBridge(QObject):
@@ -247,6 +281,7 @@ class MainWindow(QMainWindow):
         self._log_buffer = _LogBuffer()
         logging.getLogger().addHandler(self._log_buffer)
         self._load_settings()
+        self._ensure_default_presets()
         self._reload_quick_tune()
 
         self._timer = QTimer(self, interval=500, timeout=self._tick)
@@ -316,6 +351,7 @@ class MainWindow(QMainWindow):
 
         for tab_title, builders in (
             ("Listen", (self._build_server_box, self._build_tune_box, self._build_dv_box)),
+            ("Presets", (self._build_presets_tab_box,)),
             ("Audio", (self._build_audio_box, self._build_record_box)),
             ("DSP", (self._build_server_dsp_box, self._build_audio_bandpass_box, self._build_manual_notch_box)),
             ("Automation", (self._build_rigctl_box, self._build_api_box)),
@@ -354,6 +390,8 @@ class MainWindow(QMainWindow):
         self.edit_presets_action = presets_menu.addAction("&Edit presets…", self._edit_quick_tune)
         self.import_presets_action = presets_menu.addAction("&Import presets…", self._import_quick_tune)
         self.export_presets_action = presets_menu.addAction("E&xport presets…", self._export_quick_tune)
+        presets_menu.addSeparator()
+        self.reset_presets_action = presets_menu.addAction("&Reset to NOAA / FRS / GMRS defaults", self._reset_default_presets)
 
         theme_menu = bar.addMenu("&Theme")
         self.theme_action_group = QActionGroup(self)
@@ -491,36 +529,53 @@ class MainWindow(QMainWindow):
         row.addWidget(self._step_combo)
         v.addLayout(row)
 
-        # Checkable mode push buttons with 2 px accent border
+        # Checkable mode push buttons with 2 px accent border (analog row + DV row when advertised)
         mode_row = QHBoxLayout()
+        mode_row.setSpacing(4)
         self._mode_group = QButtonGroup(self)
         self._mode_buttons: dict[str, QPushButton] = {}
         for name in ANALOG_MODES:
             b = QPushButton(name, checkable=True)
+            b.setObjectName("modeButton")
             b.setMinimumWidth(48)
             b.setProperty("mode", name)
+            if name == "HDR":
+                b.setToolTip("HD Radio (NRSC-5)")
             self._mode_group.addButton(b)
             self._mode_buttons[name] = b
             mode_row.addWidget(b)
+        mode_row.addStretch(1)
+        v.addLayout(mode_row)
+
+        self._dv_mode_row_widget = QWidget()
+        dv_mode_row = QHBoxLayout(self._dv_mode_row_widget)
+        dv_mode_row.setContentsMargins(0, 0, 0, 0)
+        dv_mode_row.setSpacing(4)
+        dv_lbl = QLabel("Digital")
+        dv_lbl.setObjectName("subtleText")
+        dv_mode_row.addWidget(dv_lbl)
         for name in DIGITAL_VOICE_MODES:
             b = QPushButton(name, checkable=True)
-            b.setMinimumWidth(48)
+            b.setObjectName("modeButton")
+            b.setMinimumWidth(52)
             b.setProperty("mode", name)
             b.setToolTip(f"{name} digital voice (server-decoded)")
             b.setVisible(False)
             self._mode_group.addButton(b)
             self._mode_buttons[name] = b
-            mode_row.addWidget(b)
+            dv_mode_row.addWidget(b)
+        dv_mode_row.addStretch(1)
+        self._dv_mode_row_widget.setVisible(False)
+        v.addWidget(self._dv_mode_row_widget)
+
         self._mode_buttons["USB"].setChecked(True)
         self._mode_group.buttonClicked.connect(self._on_mode_clicked)
-        mode_row.addStretch(1)
-        v.addLayout(mode_row)
 
         # Bandwidth + Squelch + Packet/APRS
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("Bandwidth"))
         self._bw_spin = QSpinBox()
-        self._bw_spin.setRange(50, 200000)
+        self._bw_spin.setRange(50, 400000)
         self._bw_spin.setSingleStep(100)
         self._bw_spin.setSuffix(" Hz")
         self._bw_spin.setValue(2600)
@@ -550,9 +605,33 @@ class MainWindow(QMainWindow):
         self._packet_btn.toggled.connect(self._on_packet_toggled)
         row2.addWidget(self._packet_btn)
         v.addLayout(row2)
+        return box
 
-        # Quick Tune preset buttons (up to 20, 5 per row)
+    def _build_presets_tab_box(self) -> QGroupBox:
+        box = QGroupBox("Quick Tune Presets")
+        v = QVBoxLayout(box)
+        v.setSpacing(8)
+        self._presets_empty_lbl = QLabel("No presets configured. Use Edit presets… or Reset defaults below.")
+        self._presets_empty_lbl.setObjectName("subtleText")
+        self._presets_empty_lbl.hide()
+        v.addWidget(self._presets_empty_lbl)
         v.addWidget(self._build_quick_tune())
+
+        actions = QHBoxLayout()
+        edit_btn = QPushButton("Edit presets…")
+        edit_btn.clicked.connect(self._edit_quick_tune)
+        import_btn = QPushButton("Import…")
+        import_btn.clicked.connect(self._import_quick_tune)
+        export_btn = QPushButton("Export…")
+        export_btn.clicked.connect(self._export_quick_tune)
+        reset_btn = QPushButton("Reset to NOAA / FRS / GMRS")
+        reset_btn.clicked.connect(self._reset_default_presets)
+        actions.addWidget(edit_btn)
+        actions.addWidget(import_btn)
+        actions.addWidget(export_btn)
+        actions.addStretch(1)
+        actions.addWidget(reset_btn)
+        v.addLayout(actions)
         return box
 
     def _build_quick_tune(self) -> QWidget:
@@ -560,11 +639,12 @@ class MainWindow(QMainWindow):
         self._quick_tune_box.setAccessibleName("Quick Tune")
         layout = QGridLayout(self._quick_tune_box)
         layout.setContentsMargins(0, 2, 0, 0)
+        layout.setSpacing(4)
         self._quick_tune_buttons: list[QPushButton] = []
         for idx in range(MAX_PRESETS):
             btn = QPushButton()
             btn.clicked.connect(lambda _c=False, b=btn: self._on_preset_clicked(b))
-            layout.addWidget(btn, idx // 5, idx % 5)
+            layout.addWidget(btn, idx // PRESET_COLUMNS, idx % PRESET_COLUMNS)
             btn.hide()
             self._quick_tune_buttons.append(btn)
         self._quick_tune_box.hide()
@@ -584,6 +664,13 @@ class MainWindow(QMainWindow):
         self._dmr_slot_combo.addItem("TS2 only", 2)
         self._dmr_slot_combo.currentIndexChanged.connect(self._on_dmr_slot_changed)
         top.addWidget(self._dmr_slot_combo)
+        self._hdr_prog_combo = QComboBox()
+        for pid in range(4):
+            self._hdr_prog_combo.addItem(f"HD{pid + 1}", pid)
+        self._hdr_prog_combo.setToolTip("HD Radio subchannel program")
+        self._hdr_prog_combo.currentIndexChanged.connect(self._on_hdr_program_changed)
+        self._hdr_prog_combo.setVisible(False)
+        top.addWidget(self._hdr_prog_combo)
         v.addLayout(top)
 
         # Dual timeslot row for DMR (TS1 & TS2 independently)
@@ -889,12 +976,17 @@ class MainWindow(QMainWindow):
 
     def _update_dv_ui_visibility(self, mode: str) -> None:
         dv = is_digital_voice(mode)
-        self._dv_box.setVisible(dv)
+        hdr = mode == "HDR"
+        self._dv_box.setVisible(dv or hdr)
+        self._dv_box.setTitle("HD Radio" if hdr else "Digital Voice")
+        if hdr and "digital voice" in self._dv_info_lbl.text().lower():
+            self._dv_info_lbl.setText("Waiting for HD Radio sync…")
         self._dmr_slot_combo.setVisible(mode == "DMR")
         self._dmr_slots_widget.setVisible(mode == "DMR")
-        self._sq_slider.setEnabled(not dv)
-        self._sq_auto_btn.setEnabled(not dv)
-        tip = "Handled automatically in digital voice modes" if dv else ""
+        self._hdr_prog_combo.setVisible(hdr)
+        self._sq_slider.setEnabled(not dv and not hdr)
+        self._sq_auto_btn.setEnabled(not dv and not hdr)
+        tip = "Handled automatically in digital modes" if (dv or hdr) else ""
         self._sq_slider.setToolTip(tip)
         self._sq_auto_btn.setToolTip(tip or "Set squelch automatically above the current signal floor")
 
@@ -997,6 +1089,26 @@ class MainWindow(QMainWindow):
         for label, mhz, mode in entries:
             lines.append(f"{label}, {mhz:g}, {mode}\n" if mode else f"{label}, {mhz:g}\n")
         return PRESET_HEADER + "".join(lines)
+
+    def _ensure_default_presets(self) -> None:
+        if self._preset_path.exists():
+            return
+        try:
+            self._preset_path.parent.mkdir(parents=True, exist_ok=True)
+            self._preset_path.write_text(self._format_quick_tune(DEFAULT_PRESETS), encoding="utf-8")
+        except OSError as exc:
+            log.warning("Could not write default presets to %s: %s", self._preset_path, exc)
+
+    def _reset_default_presets(self) -> None:
+        try:
+            self._preset_path.parent.mkdir(parents=True, exist_ok=True)
+            self._preset_path.write_text(self._format_quick_tune(DEFAULT_PRESETS), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Reset presets", str(exc))
+            return
+        self._preset_file = None
+        self._reload_quick_tune()
+        self.statusBar().showMessage(f"Loaded {len(DEFAULT_PRESETS)} NOAA / FRS / GMRS presets", 5000)
 
     def _edit_quick_tune(self) -> None:
         self._reload_quick_tune()
@@ -1146,6 +1258,8 @@ class MainWindow(QMainWindow):
         for btn in self._quick_tune_buttons[len(entries):]:
             btn.hide()
         self._quick_tune_box.setVisible(bool(entries))
+        if hasattr(self, "_presets_empty_lbl"):
+            self._presets_empty_lbl.setVisible(not entries)
 
     def _on_preset_clicked(self, btn: QPushButton) -> None:
         mhz = btn.property("mhz")
@@ -1168,10 +1282,15 @@ class MainWindow(QMainWindow):
         self._reload_quick_tune()
 
     def _populate_modes(self) -> None:
+        any_dv = False
         for name in DIGITAL_VOICE_MODES:
             btn = self._mode_buttons.get(name)
             if btn is not None:
-                btn.setVisible(name in self._available_dv_modes)
+                vis = name in self._available_dv_modes
+                btn.setVisible(vis)
+                any_dv = any_dv or vis
+        if hasattr(self, "_dv_mode_row_widget"):
+            self._dv_mode_row_widget.setVisible(any_dv)
 
     def _append_log(self, text: str) -> None:
         self._log_view.appendPlainText(text)
@@ -1253,6 +1372,15 @@ class MainWindow(QMainWindow):
             self.service.tune(dmr_filter=dmr_filter)
         except Exception as e:
             self._append_log(f"DMR slot error: {e}")
+
+    def _on_hdr_program_changed(self) -> None:
+        if self._updating_ui:
+            return
+        prog = int(self._hdr_prog_combo.currentData() or 0)
+        try:
+            self.service.tune(audio_service_id=prog)
+        except Exception as e:
+            self._append_log(f"HD Radio program error: {e}")
 
     def _on_squelch_changed(self, val: int) -> None:
         self._sq_lbl.setText("Off" if val <= -150 else f"{val} dB")
@@ -1448,6 +1576,37 @@ class MainWindow(QMainWindow):
             self._smeter_bar.setFormat(f"{db:.1f} dB")
         elif kind == "dv_metadata" and isinstance(payload, DvMetadata):
             self._dv_box.setVisible(True)
+            if payload.protocol == "HDR":
+                self._dv_box.setTitle("HD Radio")
+                self._hdr_prog_combo.setVisible(True)
+                self._dmr_slot_combo.setVisible(False)
+                self._dmr_slots_widget.setVisible(False)
+                services = payload.raw.get("audio_services")
+                if isinstance(services, list) and services:
+                    cur_pid = self._hdr_prog_combo.currentData()
+                    self._updating_ui = True
+                    try:
+                        self._hdr_prog_combo.clear()
+                        for svc_item in services:
+                            if isinstance(svc_item, dict) and "id" in svc_item:
+                                pid = int(svc_item["id"])
+                                raw_name = str(svc_item.get("name") or "").strip()
+                                if raw_name and raw_name.lower() not in ("none", "null", "unknown"):
+                                    label = f"HD{pid + 1} - {raw_name}"
+                                else:
+                                    label = f"HD{pid + 1}"
+                                self._hdr_prog_combo.addItem(label, pid)
+                        target_pid = payload.slot if payload.slot is not None else cur_pid
+                        if target_pid is not None:
+                            idx = self._hdr_prog_combo.findData(target_pid)
+                            if idx >= 0:
+                                self._hdr_prog_combo.setCurrentIndex(idx)
+                    finally:
+                        self._updating_ui = False
+                prog_tag = f"HD{payload.slot + 1}" if payload.slot is not None else ""
+                parts = [p for p in (prog_tag, payload.source, payload.alias, payload.target) if p]
+                self._dv_info_lbl.setText(" · ".join(parts) if parts else "HD Radio synced")
+                return
             if payload.protocol == "DMR":
                 self._dmr_slots_widget.setVisible(True)
                 self._dmr_slot_combo.setVisible(True)

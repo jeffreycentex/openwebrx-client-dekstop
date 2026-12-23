@@ -74,14 +74,22 @@ class WaterfallWidget(QWidget):
 
         lo, hi = self.model.span
         if hi > lo:
-            # Frequency scale ticks
+            # Frequency scale ticks (spaced using actual text width so labels never overlap)
             p.setPen(QColor(180, 195, 220))
-            n_ticks = max(3, min(8, w // 90))
+            fm = p.fontMetrics()
+            sample_w = fm.horizontalAdvance(_format_tick(hi)) + 20
+            n_ticks = max(2, min(6, w // max(90, sample_w)))
+            last_right = -1000
             for i in range(n_ticks + 1):
                 f = lo + (hi - lo) * (i / n_ticks)
                 x = int(self.model.freq_to_x(f, w))
                 p.drawLine(x, self.SCALE_HEIGHT - 4, x, self.SCALE_HEIGHT)
-                p.drawText(max(2, min(w - 60, x - 24)), self.SCALE_HEIGHT - 6, _format_tick(f))
+                label = _format_tick(f)
+                tw = fm.horizontalAdvance(label)
+                tx = max(2, min(w - tw - 2, x - tw // 2))
+                if tx >= last_right + 8:
+                    p.drawText(tx, self.SCALE_HEIGHT - 6, label)
+                    last_right = tx + tw
 
             # Bookmark markers
             p.setPen(QColor(90, 220, 140))

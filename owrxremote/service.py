@@ -212,6 +212,7 @@ class OwrxService:
         squelch_level: float | None = None,
         profile_id: str | None = None,
         dmr_filter: int | None = None,
+        audio_service_id: int | None = None,
         secondary_mod: str | None = None,
     ) -> dict[str, Any]:
         cur = self.radio.tune
@@ -268,6 +269,11 @@ class OwrxService:
             if not isinstance(dmr_filter, int) or not (0 <= dmr_filter <= 3):
                 raise ApiError("bad_request", "dmr_filter must be 0..3", 400)
             target = dataclasses.replace(target, dmr_filter=dmr_filter)
+
+        if audio_service_id is not None:
+            if not isinstance(audio_service_id, int) or not (0 <= audio_service_id <= 15):
+                raise ApiError("bad_request", "audio_service_id must be 0..15", 400)
+            target = dataclasses.replace(target, audio_service_id=audio_service_id)
 
         applied = self.radio.set_tune(target)
         return {"tune": self._tune_dict(applied)}

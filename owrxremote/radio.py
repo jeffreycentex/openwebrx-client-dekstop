@@ -62,8 +62,13 @@ RECONNECTING = "reconnecting"
 BUSY = "busy"
 FAILED = "failed"
 
-RECONNECT_DELAY_S = 5.0
+RECONNECT_INITIAL_DELAY_S = 1.0
+RECONNECT_MAX_DELAY_S = 30.0
+RECONNECT_DELAY_S = RECONNECT_INITIAL_DELAY_S
 BUSY_DELAY_S = 15.0
+DEAD_CONNECTION_TIMEOUT_S = 15.0
+PROFILE_SWITCH_PENALTY_WINDOW_S = 10.0
+PROFILE_SWITCH_SAFE_CEILING = 24.0
 MAX_GAP_SILENCE_S = 30.0 * 60.0
 
 
@@ -118,11 +123,19 @@ class RadioController:
         # Pending mutations applied by the worker thread between messages
         self._dirty_tune = False
         self._dirty_nr = False
+        self._has_user_tune = False
         self._last_dsp_params: dict[str, Any] = {}
         self._pending_profile: str | None = None
+        self._awaiting_profile_config: str | None = None
         self._pending_center_freq: int | None = None
         self._last_profile_switch_t: float = -1e9
-        self.min_profile_switch_s: float = 0.0  # set >0 (e.g. 2.0) in production to avoid bot-ban
+        self._profile_switch_score: float = 0.0
+        self._profile_switch_warned: bool = False
+        self.min_profile_switch_s: float = 0.0  # set >0 (e.g. 1.0) in production to avoid bot-ban
+        self.dead_connection_timeout_s: float = DEAD_CONNECTION_TIMEOUT_S
+        self.reconnect_initial_delay_s: float = RECONNECT_INITIAL_DELAY_S
+        self.reconnect_max_delay_s: float = RECONNECT_MAX_DELAY_S
+        self._connected_in_session: bool = False
 
         # Audio sinks (two playback outputs + one recording sink)
         self._play_sinks: list[Any] = [None, None]
@@ -276,6 +289,7 @@ class RadioController:
                         elif self._config.get("allow_center_freq_changes"):
                             self._pending_center_freq = tune.freq_hz
             self._dirty_tune = True
+            self._has_user_tune = True
             self._wake.set()
             snap = self._tune
         self._emit("tune", snap)
@@ -284,6 +298,8 @@ class RadioController:
     def select_profile(self, profile_id: str) -> None:
         with self._lock:
             self._pending_profile = profile_id
+            self._has_user_tune = False
+            self._dirty_tune = False
             self._tune = TuneState(
                 freq_hz=self._tune.freq_hz,
                 mode=self._tune.mode,
@@ -408,6 +424,7 @@ class RadioController:
 
     def _run_worker(self) -> None:
         first_attempt = True
+        retry_delay = self.reconnect_initial_delay_s
         while not self._stop.is_set():
             with self._lock:
                 spec = self._spec
@@ -417,6 +434,7 @@ class RadioController:
             if not first_attempt:
                 self._set_state(RECONNECTING, spec.label())
             first_attempt = False
+            self._connected_in_session = False
 
             ws = WebSocketClient()
             try:
@@ -442,6 +460,8 @@ class RadioController:
                 ws.settimeout(0.25)
 
                 outcome = self._session_loop(ws, spec)
+                if self._connected_in_session:
+                    retry_delay = self.reconnect_initial_delay_s
                 if outcome == "busy":
                     self._set_state(BUSY, "server busy", error="Too many clients")
                     self._wait_retry(BUSY_DELAY_S)
@@ -457,13 +477,16 @@ class RadioController:
             except (WebSocketError, WebSocketClosed, OSError) as e:
                 if self._stop.is_set():
                     return
+                if self._connected_in_session:
+                    retry_delay = self.reconnect_initial_delay_s
                 log.warning("OpenWebRX+ connection error (%s): %s", spec.label(), e)
                 with self._lock:
                     self._last_error = str(e)
                     if self._rec_sink is not None and self._rec_gap_start is None:
                         self._rec_gap_start = self._clock()
                 self._set_state(RECONNECTING, str(e))
-                self._wait_retry(RECONNECT_DELAY_S)
+                self._wait_retry(retry_delay)
+                retry_delay = min(self.reconnect_max_delay_s, retry_delay * 2.0)
             finally:
                 ws.close()
 
@@ -480,8 +503,12 @@ class RadioController:
         }
         fft_codec = ImaAdpcmCodec()
         config_received = False
+        last_rx_t = self._clock()
         with self._lock:
             self._last_dsp_params = {}
+            self._awaiting_profile_config = None
+            if self._server_nr[0]:
+                self._dirty_nr = True
 
         def _reset_audio_codecs() -> None:
             for c in audio_codecs.values():
@@ -496,7 +523,10 @@ class RadioController:
             try:
                 kind, payload = ws.recv()
             except socket.timeout:
+                if self.dead_connection_timeout_s > 0 and (self._clock() - last_rx_t) >= self.dead_connection_timeout_s:
+                    raise WebSocketError(f"no data received for {self.dead_connection_timeout_s:.0f}s")
                 continue
+            last_rx_t = self._clock()
 
             if kind == "text":
                 assert isinstance(payload, str)
@@ -520,6 +550,7 @@ class RadioController:
                     if first_config:
                         ws.send_text(connection_properties_message(self._output_rate, self._hd_output_rate))
                         ws.send_text(dsp_start_message())
+                        self._connected_in_session = True
                         self._set_state(CONNECTED, spec.label())
                     # Reset ADPCM decoder state and cached DSP params on profile/config change
                     _reset_audio_codecs()
@@ -558,6 +589,9 @@ class RadioController:
                         self._emit("packet", pkt)
 
                 elif mtype in ("log_message", "sdr_error", "demodulator_error"):
+                    if mtype == "log_message" and "locked" in str(val).lower():
+                        with self._lock:
+                            self._awaiting_profile_config = None
                     self._emit("log", f"[{mtype}] {val}")
 
             else:
@@ -576,11 +610,26 @@ class RadioController:
 
         return "stopped"
 
+    def _can_switch_profile(self, now: float) -> tuple[bool, float]:
+        """Check min interval and OpenWebRX+ robotAlert score ceiling (< 30)."""
+        if self.min_profile_switch_s <= 0:
+            return True, 0.0
+        dt = now - self._last_profile_switch_t
+        if dt < self.min_profile_switch_s:
+            return False, self._profile_switch_score
+        decayed = max(0.0, self._profile_switch_score - max(0.0, dt - PROFILE_SWITCH_PENALTY_WINDOW_S))
+        penalty = max(0.0, PROFILE_SWITCH_PENALTY_WINDOW_S - dt)
+        projected = decayed + penalty
+        if projected >= PROFILE_SWITCH_SAFE_CEILING:
+            return False, projected
+        return True, projected
+
     def _flush_pending(self, ws: WebSocketClient, spec: ServerSpec) -> bool:
         """Send pending control messages. Returns True if audio stream format may reset."""
         reset_audio = False
         with self._lock:
             pending_prof = self._pending_profile
+            awaiting_prof = self._awaiting_profile_config
             pending_cf = self._pending_center_freq
             dirty_tune = self._dirty_tune
             dirty_nr = self._dirty_nr
@@ -592,12 +641,24 @@ class RadioController:
 
         if pending_prof is not None and pending_prof != current_prof:
             now = self._clock()
-            if now - self._last_profile_switch_t >= self.min_profile_switch_s:
+            allowed, projected = self._can_switch_profile(now)
+            if allowed:
                 with self._lock:
                     self._pending_profile = None
+                    self._awaiting_profile_config = pending_prof
                 self._last_profile_switch_t = now
+                self._profile_switch_score = projected
+                self._profile_switch_warned = False
                 ws.send_text(select_profile_message(pending_prof, spec.magic_key))
-                return True  # wait for new profile's config before sending offset_freq
+                return True  # wait for new profile's config (with center_freq) before sending offset_freq
+            if not self._profile_switch_warned:
+                self._profile_switch_warned = True
+                self._emit("log", "Delaying profile switch to respect OpenWebRX+ rate limit")
+            return False
+
+        # Hold dspcontrol while waiting for the new profile's center_freq config message.
+        if awaiting_prof is not None:
+            return False
 
         if pending_cf is not None:
             with self._lock:
@@ -625,6 +686,8 @@ class RadioController:
             }
             if tune.mode == "DMR":
                 params["dmr_filter"] = int(tune.dmr_filter)
+            if tune.mode == "HDR":
+                params["audio_service_id"] = int(tune.audio_service_id)
             with self._lock:
                 delta = {k: v for k, v in params.items() if self._last_dsp_params.get(k) != v}
                 self._last_dsp_params.update(delta)
@@ -649,12 +712,22 @@ class RadioController:
         return ""
 
     def _handle_config(self, cfg: dict[str, Any]) -> None:
+        hold_only = False
         with self._lock:
             self._config.update(cfg)
             full_id = self._current_profile_full_id()
             cf = self._config.get("center_freq")
             sr = self._config.get("samp_rate")
-            if full_id and cf is not None and sr is not None:
+            has_cf = "center_freq" in cfg
+            if self._awaiting_profile_config is not None:
+                if full_id == self._awaiting_profile_config and has_cf:
+                    self._awaiting_profile_config = None
+                else:
+                    # First of two config messages during a profile switch (no new center_freq yet):
+                    # hold the requested frequency/mode until the center_freq config arrives.
+                    hold_only = True
+                    snap_cfg = dict(self._config)
+            if not hold_only and full_id and cf is not None and sr is not None:
                 existing = self._profiles.get(full_id)
                 name = existing.name if existing else full_id
                 self._profiles[full_id] = ProfileInfo(
@@ -662,8 +735,45 @@ class RadioController:
                 )
                 if full_id not in self._profile_order:
                     self._profile_order.append(full_id)
-                # If no explicit user tune is pending, sync TuneState to server's profile start
-                if not self._dirty_tune:
+                # Preserve user's tuned frequency/mode across reconnects and config updates.
+                lo = int(cf) - int(sr) // 2
+                hi = int(cf) + int(sr) // 2
+                in_span = lo <= self._tune.freq_hz <= hi
+                if self._dirty_tune:
+                    if in_span and self._tune.profile_id != full_id:
+                        self._tune = TuneState(
+                            freq_hz=self._tune.freq_hz,
+                            mode=self._tune.mode,
+                            low_cut=self._tune.low_cut,
+                            high_cut=self._tune.high_cut,
+                            squelch_level=self._tune.squelch_level,
+                            profile_id=full_id,
+                            dmr_filter=self._tune.dmr_filter,
+                            audio_service_id=self._tune.audio_service_id,
+                            secondary_mod=self._tune.secondary_mod,
+                        )
+                elif self._has_user_tune and in_span:
+                    self._tune = TuneState(
+                        freq_hz=self._tune.freq_hz,
+                        mode=self._tune.mode,
+                        low_cut=self._tune.low_cut,
+                        high_cut=self._tune.high_cut,
+                        squelch_level=self._tune.squelch_level,
+                        profile_id=full_id,
+                        dmr_filter=self._tune.dmr_filter,
+                        audio_service_id=self._tune.audio_service_id,
+                        secondary_mod=self._tune.secondary_mod,
+                    )
+                    self._dirty_tune = True
+                elif (
+                    self._has_user_tune
+                    and self._tune.profile_id
+                    and self._tune.profile_id != full_id
+                    and self._tune.profile_id in self._profiles
+                ):
+                    self._pending_profile = self._tune.profile_id
+                    self._dirty_tune = True
+                else:
                     start_freq = self._config.get("start_freq", cf)
                     start_mod = normalize_mode(str(self._config.get("start_mod", "USB"))) or self._tune.mode
                     t = self._tune.with_freq(int(start_freq)).with_mode(start_mod)
@@ -677,9 +787,13 @@ class RadioController:
                         dmr_filter=t.dmr_filter,
                     )
                     self._dirty_tune = True
-            snap_cfg = dict(self._config)
-            snap_tune = self._tune
-            snap_profiles = [self._profiles[k] for k in self._profile_order if k in self._profiles]
+            if not hold_only:
+                snap_cfg = dict(self._config)
+                snap_tune = self._tune
+                snap_profiles = [self._profiles[k] for k in self._profile_order if k in self._profiles]
+        if hold_only:
+            self._emit("config", snap_cfg)
+            return
         self._emit("config", snap_cfg)
         self._emit("profiles", snap_profiles)
         self._emit("tune", snap_tune)
