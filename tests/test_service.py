@@ -53,6 +53,8 @@ class ServiceIntegrationTests(unittest.TestCase):
                     svc.select_profile("sdrplay|fm_broadcast")
                     self.assertTrue(_wait_until(lambda: svc.radio.active_rate == 48000))
                     self.assertTrue(_wait_until(lambda: svc.radio.recording_status()["path"] != rec_path))
+                    part1_path = svc.radio.recording_status()["path"]
+                    self.assertTrue(_wait_until(lambda: part1_path is not None and os.path.exists(part1_path) and os.path.getsize(part1_path) > 44))
 
                     stopped = svc.record_stop()
                     self.assertIsNotNone(stopped)
