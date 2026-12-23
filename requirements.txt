@@ -1,0 +1,10 @@
+# Required
+PySide6>=6.6
+numpy>=1.24
+sounddevice>=0.4.6        # PortAudio wheels included on Windows/macOS; Linux needs libportaudio2
+
+# Recommended
+scipy>=1.10               # Local audio bandpass and manual notch filters
+samplerate>=0.2.1; sys_platform != "win32"
+av>=12.0                  # PyAV (bundled FFmpeg): needed only for M4A/MP4 recording
+certifi                   # CA bundle for TLS receivers where the system store is unusable
