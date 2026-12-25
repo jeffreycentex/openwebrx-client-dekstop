@@ -2,7 +2,7 @@
 
 All notable changes to OpenWebRX+ Remote will be documented in this file.
 
-## Unreleased
+## 0.2.0-dev — 2026-12-24
 
 - **Message decoders:** Added `ACARS`, `VDL2`, `Meshtastic`, and `MeshCore` next to `APRS`, in a new **Decode** row on the Listen tab. The **Packet** tab is now **Messages**, with channel buttons, a full-text view, map links, and up to 500 messages. MeshCore reads Public and an editable list of hashtag channels.
 - **HD Radio artwork:** Shows the song's art or the station's logo. Picture messages no longer blank the station and title text.
