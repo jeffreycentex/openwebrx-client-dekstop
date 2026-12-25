@@ -90,7 +90,7 @@ Validated keys in `DspManager` (`owrx/dsp.py`):
 | `nr_enabled` | `bool` | Server-side noise reduction on/off |
 | `nr_threshold` | `int` | Server-side noise reduction threshold |
 | `dmr_filter` | `int` | DMR timeslot bitmask (`3` = TS1+TS2, `1` = TS1 only, `2` = TS2 only, `0` = none) |
-| `secondary_mod` | `str/bool` | Secondary digimode decoder ID or `false` to disable |
+| `secondary_mod` | `str/bool` | Secondary digimode decoder ID (see §8) or `false` to disable |
 | `secondary_offset_freq` | `int` | Secondary decoder frequency offset |
 | `audio_service_id` | `int` | Service selector for multi-program modes (e.g. DAB) |
 
@@ -236,3 +236,23 @@ Server emits `{"type": "metadata", "value": {...}}` with a `"protocol"` discrimi
   - `source`, `destination`
 - **RDS** (`protocol == "RDS"`):
   - Broadcast FM station PS/RT/PI fields when tuned to `wfm` / `bcfm`.
+- **HD Radio** (`mode == "HDR"`, no `protocol`):
+  - `station`, `title`, `artist`, `genre`, `slogan`, `program`, `audio_services: [{id, name}]`
+  - Pictures come as separate messages with `image` (ID), `file`, and `data` (base64 JPEG/PNG), without the text fields. File names starting with `SL` are station logos; others are artwork, which stations may send ahead of its song.
+
+---
+
+## 8. Message Decoders (`secondary_demod` Message)
+
+Started with `secondary_mod`. Every value has a `mode`, and most have `freq` (Hz) and `timestamp` (ms).
+
+| `secondary_mod` | `mod` | Cuts (Hz) | Value |
+|---|---|---|---|
+| `packet` | `nfm` | ±6250 | `mode: "APRS"`; `source`, `destination`, `path`, `lat`, `lon`, `comment`, `weather`, … |
+| `acars` | `am` | ±6000 | `mode: "ACARS"`; `aircraft` (tail), `flight`, `type`, `message`, `lat`, `lon` |
+| `vdl2` | `nfm` | ±12500 | `mode: "VDL2"`; as ACARS, plus `icao` |
+| `meshtastic` | `empty` | `null` | `mode: "Meshtastic"`; `src`, `dst`, `longName`, `nickName`, `type` (missing when encrypted), `message`, `lat`, `lon`, `battery`, … |
+| `meshcore` | `empty` | `null` | `mode: "LORA"`; `payload` (base64 raw packet) and `crc`. Only `crc == 1` is a real packet. |
+
+- `empty` takes the raw signal and sends no audio. `low_cut` and `high_cut` must be sent as `null`.
+- MeshCore packets are decoded by the client (`owrxremote/meshcore.py`): AES-128-ECB with an HMAC-SHA256 truncated to 2 bytes. A hashtag channel's key is the first 16 bytes of `SHA256("#name")`.

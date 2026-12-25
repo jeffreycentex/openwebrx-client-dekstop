@@ -8,15 +8,19 @@ See `docs/protocol/OWRX_PROTOCOL.md` for the full specification.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import struct
 import time
-from typing import Any
+from typing import Any, Iterable
 
 import numpy as np
 
-from .state import DvMetadata, PacketMessage
+from . import meshcore
+from .state import DvMetadata, HdImage, PacketMessage
+
+MAX_HD_IMAGE_BASE64 = 1_000_000
 
 # Binary frame 1-byte stream type prefixes (owrx/connection.py)
 BIN_WATERFALL = 0x01
@@ -305,8 +309,8 @@ def dsp_start_message() -> str:
 
 
 def dsp_control_message(**params: Any) -> str:
-    clean = {k: v for k, v in params.items() if v is not None}
-    return json.dumps({"type": "dspcontrol", "params": clean})
+    """None is sent as null: the raw decoders need that for `low_cut` and `high_cut`."""
+    return json.dumps({"type": "dspcontrol", "params": params})
 
 
 def select_profile_message(profile_id: str, magic_key: str = "") -> str:
@@ -349,6 +353,8 @@ def parse_dv_metadata(data: dict[str, Any]) -> DvMetadata | None:
         return None
 
     if proto == "HDR":
+        if data.get("image") is not None:
+            return None                   # Logos and artwork come separately, without the text
         station = str(data.get("station") or "")
         artist = str(data.get("artist") or "")
         title = str(data.get("title") or "")
@@ -429,11 +435,149 @@ def parse_dv_metadata(data: dict[str, Any]) -> DvMetadata | None:
     return DvMetadata(protocol=proto, active=True, raw=dict(data))
 
 
-def parse_packet_message(data: dict[str, Any], freq_hz: int = 0) -> PacketMessage | None:
-    """Normalize an OpenWebRX+ `secondary_demod` Packet/APRS payload."""
+def parse_hd_image(data: dict[str, Any]) -> HdImage | None:
+    """Station logos have file names like 'SLKCYY$$010001.jpg'."""
+    encoded = data.get("data")
+    if data.get("mode") != "HDR" or data.get("image") is None:
+        return None
+    if not isinstance(encoded, str) or len(encoded) > MAX_HD_IMAGE_BASE64:
+        return None
+    image = _decode_base64(encoded)
+    if not image:
+        return None
+    freq, program = _number(data.get("frequency")), _number(data.get("program"))
+    return HdImage(
+        data=image,
+        is_logo=str(data.get("file") or "").startswith("SL"),
+        freq_hz=int(freq) if freq is not None else None,
+        program=int(program) if program is not None else None,
+    )
+
+
+def _decode_base64(text: Any) -> bytes:
+    try:
+        return base64.b64decode(text, validate=True)
+    except (TypeError, ValueError):
+        return b""
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return value
+
+
+def _str(value: Any) -> str:
+    return str(value) if isinstance(value, (str, int, float)) and not isinstance(value, bool) else ""
+
+
+def _timestamp_utc(msg: dict[str, Any]) -> str:
+    stamp = _number(msg.get("timestamp"))
+    if stamp is not None and stamp > 0:
+        try:
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp / 1000.0 if stamp > 1e11 else stamp))
+        except (OverflowError, OSError, ValueError):
+            pass
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _weather(msg: dict[str, Any]) -> str:
+    wx = msg.get("weather")
+    if not isinstance(wx, dict):
+        return ""
+    bits = [
+        fmt.format(value)
+        for key, fmt in (("temperature", "{:.1f}°C"), ("humidity", "{:.0f}%"), ("barometricpressure", "{:.1f} hPa"))
+        if (value := _number(wx.get(key))) is not None
+    ]
+    return "WX: " + " ".join(bits) if bits else ""
+
+
+def _parse_aircraft(data: dict[str, Any], mode: str, freq_hz: int) -> PacketMessage | None:
+    """Leaves out acknowledgements and other link traffic, which carry neither
+    text nor a position and would fill the log within minutes."""
+    text = _str(data.get("message")).replace("\r\n", "\n").strip()
+    lat, lon = _number(data.get("lat")), _number(data.get("lon"))
+    if not text and (lat is None or lon is None):
+        return None
+    return PacketMessage(
+        timestamp_utc=_timestamp_utc(data),
+        freq_hz=freq_hz,
+        mode=mode,
+        source=_str(data.get("aircraft")) or _str(data.get("icao")),
+        lat=lat,
+        lon=lon,
+        comment=text,
+        raw=dict(data),
+        flight=_str(data.get("flight")),
+        kind=_str(data.get("type")),
+    )
+
+
+def _parse_meshtastic(data: dict[str, Any], freq_hz: int) -> PacketMessage | None:
+    """Fields from OpenWebRX+ `owrx/meshtastic.py`. Without a 'type', the packet
+    uses a private key; its header still says who sent it."""
+    def node(key: str, *names: str) -> str:
+        for name in names:
+            if _str(data.get(name)):
+                return _str(data[name])
+        number = _number(data.get(key))
+        return f"!{int(number):08x}" if number is not None and 0 <= number < 0xFFFF_FFFF else ""
+
+    source = node("src", "longName", "nickName")
+    if not source:
+        return None
+    kind = _str(data.get("type"))
+    parts = [_str(data.get("message"))]
+    if kind.startswith("NODEINFO"):
+        parts.append(_str(data.get("device")))
+    if kind.startswith("POSITION") and (altitude := _number(data.get("altitude"))) is not None:
+        parts.append(f"Altitude {altitude:.0f} m")
+    if (volts := _number(data.get("battery"))) is not None:
+        parts.append(f"Battery {volts:.2f} V")
+    if (use := _number(data.get("channelUse"))) is not None:
+        parts.append(f"Channel use {use:.0f}%")
+    parts.append(_weather(data))
+    return PacketMessage(
+        timestamp_utc=_timestamp_utc(data),
+        freq_hz=freq_hz,
+        mode="Meshtastic",
+        source=source,
+        destination=node("dst", "dstLongName", "dstNickName"),
+        path=_str(data.get("comment")),
+        lat=_number(data.get("lat")),
+        lon=_number(data.get("lon")),
+        comment=" | ".join(p for p in parts if p),
+        raw=dict(data),
+        # "TEXT_MESSAGE_APP" -> "Text message"
+        kind=kind.replace("_APP", "").replace("_", " ").capitalize() or "Encrypted",
+    )
+
+
+def parse_packet_message(
+    data: dict[str, Any],
+    freq_hz: int = 0,
+    mesh_channels: Iterable[meshcore.MeshChannel] = (),
+) -> PacketMessage | None:
+    """Normalize an OpenWebRX+ `secondary_demod` payload from any of the message decoders."""
     if not isinstance(data, dict):
         return None
     mode = str(data.get("mode") or "").upper()
+    freq_hz = int(_number(data.get("freq")) or freq_hz)
+    if mode in ("ACARS", "VDL2"):
+        return _parse_aircraft(data, mode, freq_hz)
+    if mode == "MESHTASTIC":
+        return _parse_meshtastic(data, freq_hz)
+    if mode == "LORA":
+        # Without a good checksum, it's mostly noise.
+        if data.get("crc") != 1:
+            return None
+        fields = meshcore.parse(_decode_base64(data.get("payload")), mesh_channels)
+        if fields is None:
+            return None
+        return PacketMessage(
+            timestamp_utc=_timestamp_utc(data), freq_hz=freq_hz, mode="MeshCore", raw=dict(data), **fields
+        )
     if mode not in ("APRS", "AIS", "SONDE", "PACKET"):
         return None
 
@@ -449,13 +593,6 @@ def parse_packet_message(data: dict[str, Any], freq_hz: int = 0) -> PacketMessag
         source = str(msg["item"])
     elif msg.get("type") == "object" and msg.get("object"):
         source = str(msg["object"])
-
-    ts_raw = msg.get("timestamp")
-    if isinstance(ts_raw, (int, float)) and ts_raw > 0:
-        ts_sec = ts_raw / 1000.0 if ts_raw > 1e11 else float(ts_raw)
-        ts_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts_sec))
-    else:
-        ts_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     path_val = msg.get("path")
     if isinstance(path_val, list):
@@ -474,21 +611,12 @@ def parse_packet_message(data: dict[str, Any], freq_hz: int = 0) -> PacketMessag
         parts.append(f"{addressee}{msg['message']}")
     if msg.get("status"):
         parts.append(str(msg["status"]))
-    if isinstance(msg.get("weather"), dict):
-        wx = msg["weather"]
-        wx_bits = []
-        if "temperature" in wx:
-            wx_bits.append(f"{wx['temperature']:.1f}°C")
-        if "humidity" in wx:
-            wx_bits.append(f"{wx['humidity']}%")
-        if "barometricpressure" in wx:
-            wx_bits.append(f"{wx['barometricpressure']:.1f} hPa")
-        if wx_bits:
-            parts.append("WX: " + " ".join(wx_bits))
+    if weather := _weather(msg):
+        parts.append(weather)
 
     return PacketMessage(
-        timestamp_utc=ts_utc,
-        freq_hz=int(freq_hz),
+        timestamp_utc=_timestamp_utc(msg),
+        freq_hz=freq_hz,
         mode=mode,
         source=source,
         destination=str(msg.get("destination") or ""),

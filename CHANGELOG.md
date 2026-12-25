@@ -2,6 +2,19 @@
 
 All notable changes to OpenWebRX+ Remote will be documented in this file.
 
+## 0.2.0-dev — 2026-12-24
+
+- **Message decoders:** Added `ACARS`, `VDL2`, `Meshtastic`, and `MeshCore` next to `APRS`, in a new **Decode** row on the Listen tab. The **Packet** tab is now **Messages**, with channel buttons, a full-text view, map links, and up to 500 messages. MeshCore reads Public and an editable list of hashtag channels.
+- **HD Radio artwork:** Shows the song's art or the station's logo. Picture messages no longer blank the station and title text.
+- **Waterfall labels:** Server bookmarks and presets show their names; click one to tune to it and start its mode or decoder.
+- **Profiles:** Automatic switching now also reaches profiles not visited yet, using the frequency range in their names. Decoders avoid profile edges, and profiles that start in a decoder run it. The profile list leaves out an SDR name that all profiles share.
+- **Changed:** Choosing a mode turns the decoder off. Squelch is off while decoding and returns afterwards. Tuning to another station goes back to `HD1`.
+- **CSV exports:** Text from the air that a spreadsheet would run as a formula is disarmed. The message export has new `flight` and `type` columns.
+- **Fixed:** Late RDS messages no longer leave an empty Digital Voice box open in other modes.
+- **Window:** Opens 100 px taller by default, so the waterfall still fits under the new rows.
+- **Docs:** New screenshots, including the Messages tab and HD Radio artwork.
+- **API / `ctl`:** `secondary_mod` (`--secondary`) accepts the new decoders; packet log entries have `flight` and `kind`.
+
 ## 0.1.0-dev — 2026-12-22 (Initial Build)
 
 - **Core Protocol & Transport:**

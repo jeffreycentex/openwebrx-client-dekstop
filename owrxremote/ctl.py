@@ -108,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     pt.add_argument("--squelch", type=float, default=None)
     pt.add_argument("--profile", default=None)
     pt.add_argument("--dmr-filter", type=int, default=None, help="DMR timeslot mask: 1=TS1, 2=TS2, 3=both")
-    pt.add_argument("--secondary", default=None, help="Secondary demodulator (e.g. 'packet' or '')")
+    pt.add_argument("--secondary", default=None, help="Message decoder: packet (APRS), acars, vdl2, meshtastic, meshcore, or '' to stop")
 
     pr = sub.add_parser("record-start")
     pr.add_argument("--path", default=None)

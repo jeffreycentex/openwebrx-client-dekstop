@@ -18,8 +18,18 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from PySide6.QtCore import QObject, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QFont, QKeySequence, QPalette
+from PySide6.QtCore import QBuffer, QByteArray, QObject, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, QUrlQuery, Signal
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QDesktopServices,
+    QFont,
+    QFontDatabase,
+    QImageReader,
+    QKeySequence,
+    QPalette,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -36,9 +46,11 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -46,6 +58,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSpinBox,
+    QSplitter,
     QStatusBar,
     QTabWidget,
     QTableWidget,
@@ -58,16 +71,20 @@ from . import __version__, themes
 from .api import ApiServer
 from .dsp import DEFAULT_AUDIO_BANDPASS, DEFAULT_AUDIO_NOTCH, HAVE_SCIPY
 from .dv import DvLogEntry
+from .meshcore import DEFAULT_HASHTAGS, normalize_hashtag
 from .radio import CONNECTED, IDLE
 from .rigctld import RigctldServer
-from .service import OwrxService, default_record_dir
+from .service import PACKET_LOG_LIMIT, OwrxService, default_record_dir
 from .sinks import HAVE_PYAV, HAVE_SOUNDDEVICE, list_output_devices, sounddevice_error
 from .state import (
     ALL_MODES,
     ANALOG_MODES,
+    DECODERS,
     DIGITAL_VOICE_MODES,
     MIN_FREQ_HZ,
+    Bookmark,
     DvMetadata,
+    HdImage,
     ModeSpec,
     PacketMessage,
     ProfileInfo,
@@ -80,13 +97,15 @@ from .waterfall_view import WaterfallWidget
 
 log = logging.getLogger(__name__)
 
-DEFAULT_WINDOW_SIZE = (720, 720)
+DEFAULT_WINDOW_SIZE = (720, 820)
 STEPS_HZ = [10, 100, 500, 1000, 5000, 6250, 12500, 25000, 50000, 100000, 200000, 1000000]
 MAX_HISTORY = 15
 MAX_PRESETS = 30
 PRESET_COLUMNS = 6
 MAX_PRESET_FILE_BYTES = 16384
 MAX_LOG_LINES = 2000
+HD_ART_SIZE = 72
+MAX_HD_ART_PIXELS = 4096 * 4096
 
 PRESET_HEADER = (
     '# OpenWebRX+ Remote quick-tune buttons: one per line:\n'
@@ -130,6 +149,43 @@ DEFAULT_PRESETS: list[tuple[str, float, str]] = [
     ("GMRS 21", 462.700, "NFM"),
     ("GMRS 22", 462.725, "NFM"),
 ]
+
+
+def csv_field(value: Any) -> str:
+    """Disarm text a spreadsheet would run as a formula: callsigns and messages
+    come from strangers over the air."""
+    text = "" if value is None else str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        try:
+            float(text)
+        except ValueError:
+            return "'" + text
+    return text
+
+
+def decode_hd_art(data: bytes) -> QPixmap:
+    """A picture at most HD_ART_SIZE wide and high; a null pixmap if it can't be read.
+    Images come from strangers over the air, so huge ones are refused."""
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    reader = QImageReader(buffer)
+    size = reader.size()
+    if not size.isValid() or size.width() * size.height() > MAX_HD_ART_PIXELS:
+        return QPixmap()
+    reader.setScaledSize(size.scaled(QSize(HD_ART_SIZE, HD_ART_SIZE), Qt.KeepAspectRatio))
+    return QPixmap.fromImage(reader.read())
+
+
+def map_url(pkt: PacketMessage) -> QUrl | None:
+    if pkt.lat is None or pkt.lon is None or not (abs(pkt.lat) <= 90 and abs(pkt.lon) <= 180):
+        return None
+    url = QUrl("https://www.openstreetmap.org/")
+    query = QUrlQuery()
+    query.addQueryItem("mlat", f"{pkt.lat:.5f}")
+    query.addQueryItem("mlon", f"{pkt.lon:.5f}")
+    url.setQuery(query)
+    url.setFragment(f"map=12/{pkt.lat:.5f}/{pkt.lon:.5f}")
+    return url
 
 
 class _EventBridge(QObject):
@@ -268,6 +324,8 @@ class MainWindow(QMainWindow):
         self._rig_server: RigctldServer | None = None
         self._updating_ui = False
         self._available_dv_modes: set[str] = set()
+        self._available_decoders: set[str] = set(DECODERS)   # until a receiver says otherwise
+        self._live_key: tuple[int, str, int] | None = None
         self._last_smeter_db: float | None = None
         self._squelch_auto_margin: float = 10.0
         self._sq_timer = QTimer(self)
@@ -372,7 +430,7 @@ class MainWindow(QMainWindow):
             self._tabs.addTab(scroll, tab_title)
 
         self._tabs.addTab(self._build_dv_log_tab(), "DV Log")
-        self._tabs.addTab(self._build_packet_tab(), "Packet")
+        self._tabs.addTab(self._build_packet_tab(), "Messages")
         self._tabs.addTab(self._build_log_tab(), "Log")
 
         self.setCentralWidget(central)
@@ -568,10 +626,33 @@ class MainWindow(QMainWindow):
         self._dv_mode_row_widget.setVisible(False)
         v.addWidget(self._dv_mode_row_widget)
 
+        self._decoder_row_widget = QWidget()
+        decoder_row = QHBoxLayout(self._decoder_row_widget)
+        decoder_row.setContentsMargins(0, 0, 0, 0)
+        decoder_row.setSpacing(4)
+        decoder_lbl = QLabel("Decode")
+        decoder_lbl.setObjectName("subtleText")
+        decoder_row.addWidget(decoder_lbl)
+        self._decoder_buttons: dict[str, QPushButton] = {}
+        for key, dec in DECODERS.items():
+            b = QPushButton(dec.label, checkable=True)
+            b.setObjectName("modeButton")
+            b.setMinimumWidth(52)
+            b.setToolTip(
+                f"Decode {dec.label} on this frequency (decoded by the receiver)."
+                + (" No audio while it runs." if dec.raw else "")
+                + " Common channels are on the Messages tab."
+            )
+            b.clicked.connect(lambda checked, k=key: self._tune_decoder(k if checked else ""))
+            self._decoder_buttons[key] = b
+            decoder_row.addWidget(b)
+        decoder_row.addStretch(1)
+        v.addWidget(self._decoder_row_widget)
+
         self._mode_buttons["USB"].setChecked(True)
         self._mode_group.buttonClicked.connect(self._on_mode_clicked)
 
-        # Bandwidth + Squelch + Packet/APRS
+        # Bandwidth + Squelch
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("Bandwidth"))
         self._bw_spin = QSpinBox()
@@ -598,12 +679,6 @@ class MainWindow(QMainWindow):
         self._sq_lbl = QLabel("Off")
         self._sq_lbl.setMinimumWidth(48)
         row2.addWidget(self._sq_lbl)
-
-        self._packet_btn = QPushButton("APRS")
-        self._packet_btn.setCheckable(True)
-        self._packet_btn.setToolTip("Enable OpenWebRX+ server-side Packet / APRS decoder (NFM ±6.25 kHz)")
-        self._packet_btn.toggled.connect(self._on_packet_toggled)
-        row2.addWidget(self._packet_btn)
         v.addLayout(row2)
         return box
 
@@ -656,7 +731,13 @@ class MainWindow(QMainWindow):
         v.setSpacing(4)
 
         top = QHBoxLayout()
+        self._hd_art_lbl = QLabel()
+        self._hd_art_lbl.setAccessibleName("HD Radio artwork")
+        self._hd_art_lbl.setVisible(False)
+        top.addWidget(self._hd_art_lbl)
         self._dv_info_lbl = QLabel("Waiting for digital voice frame…")
+        self._dv_info_lbl.setTextFormat(Qt.PlainText)
+        self._dv_info_lbl.setWordWrap(True)
         top.addWidget(self._dv_info_lbl, 1)
         self._dmr_slot_combo = QComboBox()
         self._dmr_slot_combo.addItem("TS1 + TS2", 3)
@@ -727,6 +808,7 @@ class MainWindow(QMainWindow):
 
         self._wf_view = WaterfallWidget(self._wf_model)
         self._wf_view.tuneRequested.connect(self._on_waterfall_tune)
+        self._wf_view.bookmarkRequested.connect(self._on_bookmark_clicked)
         wfl.addWidget(self._wf_view, 1)
         return wf_box
 
@@ -945,7 +1027,7 @@ class MainWindow(QMainWindow):
                 w = csv.writer(f)
                 w.writerow(["timestamp_utc", "freq_mhz", "protocol", "slot", "source", "target", "alias", "mode"])
                 for e in self.service.dv.log_entries():
-                    w.writerow([
+                    w.writerow(map(csv_field, [
                         e.timestamp_utc,
                         f"{e.freq_hz / 1_000_000.0:.6f}",
                         e.protocol,
@@ -954,7 +1036,7 @@ class MainWindow(QMainWindow):
                         e.target,
                         e.alias,
                         e.mode,
-                    ])
+                    ]))
         except OSError as e:
             QMessageBox.warning(self, "Export DV Log", str(e))
 
@@ -974,7 +1056,7 @@ class MainWindow(QMainWindow):
         if self._dv_table.rowCount() > 200:
             self._dv_table.setRowCount(200)
 
-    def _update_dv_ui_visibility(self, mode: str) -> None:
+    def _update_dv_ui_visibility(self, mode: str, decoder: str = "") -> None:
         dv = is_digital_voice(mode)
         hdr = mode == "HDR"
         self._dv_box.setVisible(dv or hdr)
@@ -984,26 +1066,77 @@ class MainWindow(QMainWindow):
         self._dmr_slot_combo.setVisible(mode == "DMR")
         self._dmr_slots_widget.setVisible(mode == "DMR")
         self._hdr_prog_combo.setVisible(hdr)
-        self._sq_slider.setEnabled(not dv and not hdr)
-        self._sq_auto_btn.setEnabled(not dv and not hdr)
-        tip = "Handled automatically in digital modes" if (dv or hdr) else ""
+        automatic = dv or hdr or bool(decoder)
+        self._sq_slider.setEnabled(not automatic)
+        self._sq_auto_btn.setEnabled(not automatic)
+        tip = "Off while decoding" if decoder else "Handled automatically in digital modes" if automatic else ""
         self._sq_slider.setToolTip(tip)
         self._sq_auto_btn.setToolTip(tip or "Set squelch automatically above the current signal floor")
 
     def _build_packet_tab(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        self._pkt_table = QTableWidget(0, 6)
-        self._pkt_table.setHorizontalHeaderLabels(["UTC", "MHz", "Callsign", "Dest / Path", "Coord", "Comment"])
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Decoder"))
+        self._channel_combo = QComboBox()
+        for key, dec in DECODERS.items():
+            self._channel_combo.addItem(dec.label, key)
+        self._channel_combo.currentIndexChanged.connect(self._refresh_channels)
+        row.addWidget(self._channel_combo)
+        self._channel_buttons: list[QPushButton] = []
+        for _ in range(max(len(d.channels) for d in DECODERS.values())):
+            btn = QPushButton(checkable=True)
+            btn.setObjectName("modeButton")
+            btn.clicked.connect(lambda checked, b=btn: self._on_channel_clicked(b, checked))
+            row.addWidget(btn)
+            self._channel_buttons.append(btn)
+        row.addStretch(1)
+        self._mesh_channels_btn = QPushButton("Channels…")
+        self._mesh_channels_btn.setToolTip("Choose which MeshCore hashtag channels to read")
+        self._mesh_channels_btn.clicked.connect(self._edit_mesh_channels)
+        row.addWidget(self._mesh_channels_btn)
+        lay.addLayout(row)
+        self._decoder_hint_lbl = QLabel()
+        self._decoder_hint_lbl.setObjectName("subtleText")
+        self._decoder_hint_lbl.setWordWrap(True)
+        lay.addWidget(self._decoder_hint_lbl)
+
+        self._pkt_table = QTableWidget(0, 7)
+        self._pkt_table.setHorizontalHeaderLabels(["UTC", "MHz", "Decoder", "From", "To / Path", "Type", "Message"])
         self._pkt_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._pkt_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._pkt_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self._pkt_table.setWordWrap(False)
         self._pkt_table.verticalHeader().setVisible(False)
         hdr = self._pkt_table.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.ResizeToContents)
         hdr.setStretchLastSection(True)
-        lay.addWidget(self._pkt_table, 1)
+        for col, width in ((4, 110), (5, 110)):     # leave the room to the message
+            hdr.setSectionResizeMode(col, QHeaderView.Interactive)
+            self._pkt_table.setColumnWidth(col, width)
+        self._pkt_table.itemSelectionChanged.connect(self._show_selected_packet)
+        self._pkt_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._pkt_table.customContextMenuRequested.connect(self._on_packet_menu)
+
+        # Aircraft messages can run to dozens of lines: the selected one is shown in full.
+        self._pkt_detail = QPlainTextEdit(readOnly=True)
+        self._pkt_detail.setAccessibleName("Selected message")
+        self._pkt_detail.setPlaceholderText("Select a message to read all of it.")
+        self._pkt_detail.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(self._pkt_table)
+        split.addWidget(self._pkt_detail)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 1)
+        lay.addWidget(split, 1)
 
         btns = QHBoxLayout()
+        self._pkt_map_btn = QPushButton("Show on map")
+        self._pkt_map_btn.setToolTip("Open the selected message's position in OpenStreetMap")
+        self._pkt_map_btn.setEnabled(False)
+        self._pkt_map_btn.clicked.connect(self._open_packet_map)
+        btns.addWidget(self._pkt_map_btn)
         btns.addStretch(1)
         clear_btn = QPushButton("Clear")
         clear_btn.clicked.connect(self._on_clear_packet_log)
@@ -1012,62 +1145,134 @@ class MainWindow(QMainWindow):
         btns.addWidget(clear_btn)
         btns.addWidget(export_btn)
         lay.addLayout(btns)
+        self._refresh_channels()
         return page
+
+    def _tune_decoder(self, decoder: str, freq_hz: int | None = None) -> None:
+        try:
+            self.service.tune(freq_hz=freq_hz, secondary_mod=decoder)
+        except Exception as e:
+            self._append_log(f"Decoder error: {e}")
+
+    def _on_channel_clicked(self, btn: QPushButton, checked: bool) -> None:
+        if checked:
+            self._tune_decoder(self._channel_combo.currentData(), btn.property("hz"))
+        else:
+            self._tune_decoder("")
+
+    def _refresh_channels(self) -> None:
+        """Show the chosen decoder's channels, with the running one highlighted."""
+        key = self._channel_combo.currentData()
+        dec = DECODERS[key]
+        tune = self.service.radio.tune
+        usable = key in self._available_decoders
+        for i, btn in enumerate(self._channel_buttons):
+            btn.setVisible(i < len(dec.channels))
+            if i < len(dec.channels):
+                btn.setText(f"{dec.channels[i] / 1e6:.3f}")
+                btn.setProperty("hz", dec.channels[i])
+                btn.setAccessibleName(f"{dec.label} on {dec.channels[i] / 1e6:.3f} megahertz")
+                btn.setChecked(tune.secondary_mod == key and tune.freq_hz == dec.channels[i])
+                btn.setEnabled(usable)
+        self._mesh_channels_btn.setVisible(key == "meshcore")
+        running = DECODERS.get(tune.secondary_mod)
+        if not usable:
+            hint = f"This receiver doesn't decode {dec.label}."
+        elif running is not None:
+            hint = f"Decoding {running.label} on {tune.freq_hz / 1e6:.4f} MHz. Click the channel again to stop."
+        else:
+            hint = f"For another frequency, tune to it and choose {dec.label} on the Listen tab."
+        self._decoder_hint_lbl.setText(hint)
+
+    def _edit_mesh_channels(self) -> None:
+        text, ok = QInputDialog.getMultiLineText(
+            self, "MeshCore channels",
+            "Hashtag channels to read, one per line. Capital letters matter.\nPublic is always read.",
+            "\n".join(self._mesh_channels),
+        )
+        if ok:
+            self._set_mesh_channels(text)
+            self._settings.setValue("mesh_channels", "\n".join(self._mesh_channels))
+
+    def _set_mesh_channels(self, text: str) -> None:
+        names = (normalize_hashtag(line) for line in text.splitlines())
+        self._mesh_channels = list(dict.fromkeys(n for n in names if n))
+        self.service.set_mesh_channels(self._mesh_channels)
+
+    def _selected_packet(self) -> PacketMessage | None:
+        rows = self._pkt_table.selectionModel().selectedRows()
+        return self._pkt_table.item(rows[0].row(), 0).data(Qt.UserRole) if rows else None
+
+    @staticmethod
+    def _packet_text(pkt: PacketMessage) -> str:
+        """The whole message, for reading and copying."""
+        who = " · ".join(p for p in (pkt.flight, pkt.source) if p) or pkt.mode
+        if pkt.destination:
+            who += f" → {pkt.destination}"
+        details = [pkt.timestamp_utc, f"{pkt.freq_hz / 1e6:.4f} MHz", pkt.mode, pkt.kind, pkt.path]
+        if pkt.lat is not None and pkt.lon is not None:
+            details.append(f"{pkt.lat:.4f}, {pkt.lon:.4f}")
+        return "\n".join(p for p in (who, " · ".join(d for d in details if d), pkt.comment) if p)
+
+    def _show_selected_packet(self) -> None:
+        pkt = self._selected_packet()
+        self._pkt_detail.setPlainText(self._packet_text(pkt) if pkt else "")
+        self._pkt_map_btn.setEnabled(pkt is not None and map_url(pkt) is not None)
+
+    def _on_packet_menu(self, pos) -> None:
+        pkt = self._selected_packet()
+        if pkt is None:
+            return
+        menu = QMenu(self)
+        menu.addAction("Copy", lambda: QApplication.clipboard().setText(self._packet_text(pkt)))
+        if map_url(pkt) is not None:
+            menu.addAction("Show on map", self._open_packet_map)
+        menu.exec(self._pkt_table.viewport().mapToGlobal(pos))
+
+    def _open_packet_map(self) -> None:
+        pkt = self._selected_packet()
+        url = map_url(pkt) if pkt is not None else None
+        if url is not None:
+            QDesktopServices.openUrl(url)
 
     def _on_clear_packet_log(self) -> None:
         self.service.clear_packet_log()
         self._pkt_table.setRowCount(0)
+        self._show_selected_packet()
 
     def _on_export_packet_csv(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "Export Packet/APRS Log", "aprs_log.csv", "CSV files (*.csv)")
+        path, _ = QFileDialog.getSaveFileName(self, "Export messages", "messages.csv", "CSV files (*.csv)")
         if not path:
             return
+        columns = ["mode", "source", "destination", "path", "lat", "lon", "comment", "flight", "kind"]
         try:
             with open(path, "w", encoding="utf-8", newline="") as f:
                 w = csv.writer(f)
-                w.writerow(["timestamp_utc", "freq_mhz", "mode", "source", "destination", "path", "lat", "lon", "comment"])
+                w.writerow(["timestamp_utc", "freq_mhz"] + columns[:-1] + ["type"])
                 for p in self.service.packet_log():
-                    w.writerow([
-                        p["timestamp_utc"],
-                        f"{p['freq_hz'] / 1_000_000.0:.6f}",
-                        p["mode"],
-                        p["source"],
-                        p["destination"],
-                        p["path"],
-                        p["lat"] if p["lat"] is not None else "",
-                        p["lon"] if p["lon"] is not None else "",
-                        p["comment"],
-                    ])
+                    w.writerow([p["timestamp_utc"], f"{p['freq_hz'] / 1_000_000.0:.6f}"] + [csv_field(p[c]) for c in columns])
         except OSError as e:
-            QMessageBox.warning(self, "Export Packet/APRS Log", str(e))
+            QMessageBox.warning(self, "Export messages", str(e))
 
     def _append_packet_row(self, pkt: PacketMessage) -> None:
         self._pkt_table.insertRow(0)
         dest_path = pkt.destination
         if pkt.path:
             dest_path = f"{dest_path} via {pkt.path}" if dest_path else pkt.path
-        coord = f"{pkt.lat:.4f}, {pkt.lon:.4f}" if pkt.lat is not None and pkt.lon is not None else "—"
         vals = [
-            pkt.timestamp_utc.replace("T", " ").rstrip("Z"),
-            f"{pkt.freq_hz / 1_000_000.0:.4f}",
-            pkt.source or "—",
+            pkt.timestamp_utc[11:19],
+            f"{pkt.freq_hz / 1_000_000.0:.3f}",
+            pkt.mode,
+            " · ".join(p for p in (pkt.flight, pkt.source) if p) or "—",
             dest_path or "—",
-            coord,
-            pkt.comment,
+            pkt.kind or "—",
+            " ".join(pkt.comment.split()),
         ]
         for col, text in enumerate(vals):
             self._pkt_table.setItem(0, col, QTableWidgetItem(text))
-        if self._pkt_table.rowCount() > 200:
-            self._pkt_table.setRowCount(200)
-
-    def _on_packet_toggled(self, checked: bool) -> None:
-        if self._updating_ui:
-            return
-        try:
-            self.service.tune(secondary_mod="packet" if checked else "")
-        except Exception as e:
-            self._append_log(f"Packet/APRS error: {e}")
-            self._packet_btn.setChecked(False)
+        self._pkt_table.item(0, 0).setData(Qt.UserRole, pkt)
+        if self._pkt_table.rowCount() > PACKET_LOG_LIMIT:
+            self._pkt_table.setRowCount(PACKET_LOG_LIMIT)
 
     def _build_log_tab(self) -> QWidget:
         page = QWidget()
@@ -1258,6 +1463,9 @@ class MainWindow(QMainWindow):
         for btn in self._quick_tune_buttons[len(entries):]:
             btn.hide()
         self._quick_tune_box.setVisible(bool(entries))
+        self._wf_view.set_presets([
+            Bookmark(name=label, freq_hz=round(mhz * 1e6), modulation=mode or "") for label, mhz, mode in entries
+        ])
         if hasattr(self, "_presets_empty_lbl"):
             self._presets_empty_lbl.setVisible(not entries)
 
@@ -1291,6 +1499,37 @@ class MainWindow(QMainWindow):
                 any_dv = any_dv or vis
         if hasattr(self, "_dv_mode_row_widget"):
             self._dv_mode_row_widget.setVisible(any_dv)
+
+    def _populate_decoders(self) -> None:
+        for key, btn in self._decoder_buttons.items():
+            btn.setVisible(key in self._available_decoders)
+        self._decoder_row_widget.setVisible(bool(self._available_decoders))
+        self._refresh_channels()
+
+    def _sync_mode_buttons(self, tune: TuneState) -> None:
+        """Highlight the mode and decoder. Raw decoders use no mode, so none is highlighted."""
+        self._mode_group.setExclusive(False)
+        for name, btn in self._mode_buttons.items():
+            btn.setChecked(name == tune.mode and not tune.is_raw)
+        self._mode_group.setExclusive(True)
+        for key, btn in self._decoder_buttons.items():
+            btn.setChecked(key == tune.secondary_mod)
+        self._bw_spin.setEnabled(not tune.is_raw)
+
+    def _show_hd_art(self, image: HdImage | None) -> None:
+        pixmap = decode_hd_art(image.data) if image is not None else QPixmap()
+        self._hd_art_lbl.setPixmap(pixmap)
+        self._hd_art_lbl.setVisible(not pixmap.isNull())
+        self._hd_art_lbl.setToolTip("" if image is None else "Station logo" if image.is_logo else "Artwork")
+
+    def _reset_live_info(self, tune: TuneState) -> None:
+        """Forget the last station's or transmission's details after tuning away."""
+        key = (tune.freq_hz, tune.mode, tune.audio_service_id)
+        if key != self._live_key:
+            self._live_key = key
+            self._dv_info_lbl.setText(
+                "Waiting for HD Radio sync…" if tune.mode == "HDR" else "Waiting for digital voice frame…"
+            )
 
     def _append_log(self, text: str) -> None:
         self._log_view.appendPlainText(text)
@@ -1413,6 +1652,15 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._append_log(f"Waterfall tune error: {e}")
 
+    def _on_bookmark_clicked(self, bm: Bookmark) -> None:
+        try:
+            if bm.decoder:
+                self.service.tune(freq_hz=bm.freq_hz, secondary_mod=bm.decoder)
+            else:
+                self.service.tune(freq_hz=bm.freq_hz, mode=normalize_mode(bm.modulation))
+        except Exception as e:
+            self._append_log(f"Bookmark error: {e}")
+
     def _refresh_audio_devices(self) -> None:
         devs = list_output_devices() if HAVE_SOUNDDEVICE else []
         for combo in self._play_combos:
@@ -1524,9 +1772,13 @@ class MainWindow(QMainWindow):
             try:
                 cur_pid = self.service.radio.tune.profile_id
                 self._profile_combo.clear()
+                # Without the SDR's name when every profile starts with the same one.
+                names = [p.name for p in payload]
+                prefix = names[0].partition(" ")[0] + " " if len(names) > 1 else ""
+                cut = len(prefix) if all(n.startswith(prefix) and len(n) > len(prefix) for n in names) else 0
                 for p in payload:
                     if isinstance(p, ProfileInfo):
-                        self._profile_combo.addItem(p.name, p.id)
+                        self._profile_combo.addItem(p.name[cut:], p.id)
                 idx = self._profile_combo.findData(cur_pid)
                 if idx >= 0:
                     self._profile_combo.setCurrentIndex(idx)
@@ -1537,6 +1789,10 @@ class MainWindow(QMainWindow):
             if dv != self._available_dv_modes:
                 self._available_dv_modes = dv
                 self._populate_modes()
+            decoders = {m.modulation for m in payload if isinstance(m, ModeSpec)} & set(DECODERS)
+            if decoders != self._available_decoders:
+                self._available_decoders = decoders
+                self._populate_decoders()
         elif kind == "config":
             cf = payload.get("center_freq")
             sr = payload.get("samp_rate")
@@ -1553,9 +1809,7 @@ class MainWindow(QMainWindow):
             self._updating_ui = True
             try:
                 self._freq_spin.setValue(payload.freq_hz / 1_000_000.0)
-                btn = self._mode_buttons.get(payload.mode)
-                if btn is not None:
-                    btn.setChecked(True)
+                self._sync_mode_buttons(payload)
                 self._bw_spin.setValue(max(50, payload.passband))
                 if not self._sq_slider.isSliderDown():
                     sq = int(round(payload.squelch_level))
@@ -1564,8 +1818,11 @@ class MainWindow(QMainWindow):
                 pidx = self._profile_combo.findData(payload.profile_id)
                 if pidx >= 0:
                     self._profile_combo.setCurrentIndex(pidx)
-                self._update_dv_ui_visibility(payload.mode)
-                self._packet_btn.setChecked(payload.secondary_mod == "packet")
+                self._update_dv_ui_visibility(payload.mode, payload.secondary_mod)
+                self._reset_live_info(payload)
+                if payload.secondary_mod in DECODERS:
+                    self._channel_combo.setCurrentIndex(self._channel_combo.findData(payload.secondary_mod))
+                self._refresh_channels()
                 self._wf_view.set_tune(payload)
             finally:
                 self._updating_ui = False
@@ -1575,6 +1832,8 @@ class MainWindow(QMainWindow):
             self._smeter_bar.setValue(int(max(-130, min(-10, round(db)))))
             self._smeter_bar.setFormat(f"{db:.1f} dB")
         elif kind == "dv_metadata" and isinstance(payload, DvMetadata):
+            if normalize_mode(payload.protocol) != self.service.radio.tune.mode:
+                return                    # RDS, or left over from the previous mode
             self._dv_box.setVisible(True)
             if payload.protocol == "HDR":
                 self._dv_box.setTitle("HD Radio")
@@ -1604,8 +1863,9 @@ class MainWindow(QMainWindow):
                     finally:
                         self._updating_ui = False
                 prog_tag = f"HD{payload.slot + 1}" if payload.slot is not None else ""
-                parts = [p for p in (prog_tag, payload.source, payload.alias, payload.target) if p]
-                self._dv_info_lbl.setText(" · ".join(parts) if parts else "HD Radio synced")
+                station = " · ".join(p for p in (prog_tag, payload.source, payload.mode) if p)
+                lines = [p for p in (station, payload.alias, payload.target) if p]
+                self._dv_info_lbl.setText("\n".join(lines) if lines else "HD Radio synced")
                 return
             if payload.protocol == "DMR":
                 self._dmr_slots_widget.setVisible(True)
@@ -1630,6 +1890,8 @@ class MainWindow(QMainWindow):
                 self._dv_info_lbl.setText("  ".join(parts))
             else:
                 self._dv_info_lbl.setText(f"{payload.protocol}: Idle")
+        elif kind == "hd_art":
+            self._show_hd_art(payload)
         elif kind == "dv_log_entry" and isinstance(payload, DvLogEntry):
             self._append_dv_log_row(payload)
         elif kind == "packet" and isinstance(payload, PacketMessage):
@@ -1657,6 +1919,7 @@ class MainWindow(QMainWindow):
         rec_dir = str(self._settings.value("record_dir", ""))
         if rec_dir:
             self._rec_dir_edit.setText(rec_dir)
+        self._set_mesh_channels(str(self._settings.value("mesh_channels", "\n".join(DEFAULT_HASHTAGS)) or ""))
 
     def closeEvent(self, event) -> None:
         history = [self._server_combo.itemText(i) for i in range(self._server_combo.count())]

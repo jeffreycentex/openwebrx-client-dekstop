@@ -17,10 +17,12 @@ import socket
 import ssl
 import threading
 import time
-from typing import Any, Callable
+from dataclasses import replace
+from typing import Any, Callable, Iterable
 
 import numpy as np
 
+from . import meshcore
 from .dsp import AudioFilter, DEFAULT_AUDIO_BANDPASS, DEFAULT_AUDIO_NOTCH, DEFAULT_SERVER_NR
 from .protocol import (
     BIN_AUDIO,
@@ -36,18 +38,22 @@ from .protocol import (
     handshake_message,
     parse_dv_metadata,
     parse_handshake_reply,
+    parse_hd_image,
     parse_packet_message,
     select_profile_message,
     set_frequency_message,
     smeter_to_db,
 )
 from .state import (
+    DECODERS,
+    SQUELCH_DISABLED_DB,
     Bookmark,
     DvMetadata,
     ModeSpec,
     ProfileInfo,
     ServerSpec,
     TuneState,
+    contains_well,
     mode_to_owrx,
     normalize_mode,
 )
@@ -126,6 +132,8 @@ class RadioController:
         self._has_user_tune = False
         self._last_dsp_params: dict[str, Any] = {}
         self._pending_profile: str | None = None
+        self._pending_is_tuning = False         # we picked it to reach a frequency, not the user
+        self._mesh_channels = meshcore.hashtag_channels(meshcore.DEFAULT_HASHTAGS)
         self._awaiting_profile_config: str | None = None
         self._pending_center_freq: int | None = None
         self._last_profile_switch_t: float = -1e9
@@ -271,23 +279,37 @@ class RadioController:
 
     def set_tune(self, tune: TuneState) -> TuneState:
         with self._lock:
-            old_profile = self._tune.profile_id
+            old = self._tune
             self._tune = tune
-            if tune.profile_id and tune.profile_id != old_profile:
+            if tune.profile_id and tune.profile_id != old.profile_id:
                 self._pending_profile = tune.profile_id
+                self._pending_is_tuning = False
             else:
                 # Check if frequency is outside current profile and another known profile covers it
                 cf = self._config.get("center_freq")
                 sr = self._config.get("samp_rate")
                 if cf is not None and sr is not None:
-                    lo = int(cf) - int(sr) // 2
-                    hi = int(cf) + int(sr) // 2
-                    if not (lo <= tune.freq_hz <= hi):
+                    span = (int(cf) - int(sr) // 2, int(cf) + int(sr) // 2)
+                    new_channel = bool(tune.secondary_mod) and (
+                        (tune.secondary_mod, tune.freq_hz) != (old.secondary_mod, old.freq_hz)
+                    )
+                    if not (span[0] <= tune.freq_hz <= span[1]):
                         match = self._find_profile_for_freq(tune.freq_hz)
-                        if match is not None and match != self._tune.profile_id:
+                        if match is not None:
                             self._pending_profile = match
+                            self._pending_is_tuning = True
                         elif self._config.get("allow_center_freq_changes"):
                             self._pending_center_freq = tune.freq_hz
+                    elif (
+                        new_channel
+                        and not contains_well(span, tune.freq_hz)
+                        and (match := self._find_profile_for_freq(tune.freq_hz, well=True)) is not None
+                    ):
+                        # Decoders need a clean signal, which receivers' filters spoil near the edges.
+                        self._pending_profile = match
+                        self._pending_is_tuning = True
+                    elif self._pending_is_tuning:
+                        self._pending_profile = None    # tuned back before the switch went out
             self._dirty_tune = True
             self._has_user_tune = True
             self._wake.set()
@@ -298,18 +320,18 @@ class RadioController:
     def select_profile(self, profile_id: str) -> None:
         with self._lock:
             self._pending_profile = profile_id
+            self._pending_is_tuning = False
             self._has_user_tune = False
-            self._dirty_tune = False
-            self._tune = TuneState(
-                freq_hz=self._tune.freq_hz,
-                mode=self._tune.mode,
-                low_cut=self._tune.low_cut,
-                high_cut=self._tune.high_cut,
-                squelch_level=self._tune.squelch_level,
-                profile_id=profile_id,
-                dmr_filter=self._tune.dmr_filter,
-            )
+            # On the profile we already have, only the decoder is left to turn off.
+            self._dirty_tune = profile_id == self._current_profile_full_id()
+            self._tune = replace(self._tune.with_decoder(""), profile_id=profile_id, audio_service_id=0)
             self._wake.set()
+
+    def set_mesh_channels(self, hashtags: Iterable[str]) -> None:
+        """MeshCore channels to read besides Public."""
+        channels = meshcore.hashtag_channels(hashtags)
+        with self._lock:
+            self._mesh_channels = channels
 
     def set_server_nr(self, enabled: bool, threshold: int = 0) -> None:
         with self._lock:
@@ -415,12 +437,20 @@ class RadioController:
                 self._last_error = error
         self._emit("state", (state, detail))
 
-    def _find_profile_for_freq(self, freq_hz: int) -> str | None:
+    def _find_profile_for_freq(self, freq_hz: int, well: bool = False) -> str | None:
+        """The narrowest other profile covering `freq_hz`: visited ones first, then
+        ones whose name says so. `well` leaves out frequencies near the edges."""
+        current = self._current_profile_full_id()
+        found: list[tuple[bool, int, str]] = []
         for pid in self._profile_order:
             p = self._profiles.get(pid)
-            if p is not None and p.contains(freq_hz):
-                return pid
-        return None
+            if p is None or p.span is None or pid == current:
+                continue
+            lo, hi = p.span
+            if contains_well(p.span, freq_hz) if well else lo <= freq_hz <= hi:
+                # For `well`, the width matters more than whether we've been there.
+                found.append((not well and p.min_freq is None, hi - lo, pid))
+        return min(found)[2] if found else None
 
     def _run_worker(self) -> None:
         first_attempt = True
@@ -575,6 +605,10 @@ class RadioController:
                     self._emit("smeter", db)
 
                 elif mtype == "metadata" and isinstance(val, dict):
+                    image = parse_hd_image(val)
+                    if image is not None:
+                        self._emit("hd_image", image)
+                        continue
                     dv = parse_dv_metadata(val)
                     if dv is not None:
                         with self._lock:
@@ -584,7 +618,8 @@ class RadioController:
                 elif mtype == "secondary_demod" and isinstance(val, dict):
                     with self._lock:
                         cur_hz = self._tune.freq_hz
-                    pkt = parse_packet_message(val, freq_hz=cur_hz)
+                        channels = self._mesh_channels
+                    pkt = parse_packet_message(val, freq_hz=cur_hz, mesh_channels=channels)
                     if pkt is not None:
                         self._emit("packet", pkt)
 
@@ -684,12 +719,17 @@ class RadioController:
                 "squelch_level": sq_val,
                 "secondary_mod": tune.secondary_mod if tune.secondary_mod else False,
             }
+            if tune.secondary_mod in DECODERS:
+                params["squelch_level"] = int(SQUELCH_DISABLED_DB)  # it would starve them of weak signals
+            if tune.is_raw:
+                params.update(mod="empty", low_cut=None, high_cut=None)
             if tune.mode == "DMR":
                 params["dmr_filter"] = int(tune.dmr_filter)
             if tune.mode == "HDR":
                 params["audio_service_id"] = int(tune.audio_service_id)
             with self._lock:
-                delta = {k: v for k, v in params.items() if self._last_dsp_params.get(k) != v}
+                sent = self._last_dsp_params
+                delta = {k: v for k, v in params.items() if k not in sent or sent[k] != v}
                 self._last_dsp_params.update(delta)
                 self._dirty_tune = False
             if delta:
@@ -713,6 +753,7 @@ class RadioController:
 
     def _handle_config(self, cfg: dict[str, Any]) -> None:
         hold_only = False
+        uncovered_mhz: float | None = None
         with self._lock:
             self._config.update(cfg)
             full_id = self._current_profile_full_id()
@@ -740,30 +781,21 @@ class RadioController:
                 hi = int(cf) + int(sr) // 2
                 in_span = lo <= self._tune.freq_hz <= hi
                 if self._dirty_tune:
-                    if in_span and self._tune.profile_id != full_id:
-                        self._tune = TuneState(
-                            freq_hz=self._tune.freq_hz,
-                            mode=self._tune.mode,
-                            low_cut=self._tune.low_cut,
-                            high_cut=self._tune.high_cut,
-                            squelch_level=self._tune.squelch_level,
-                            profile_id=full_id,
-                            dmr_filter=self._tune.dmr_filter,
-                            audio_service_id=self._tune.audio_service_id,
-                            secondary_mod=self._tune.secondary_mod,
-                        )
+                    if in_span:
+                        self._tune = replace(self._tune, profile_id=full_id)
+                        if self._pending_profile is None:
+                            self._pending_is_tuning = False
+                    elif self._pending_is_tuning and self._pending_profile is None:
+                        # The profile's name promised more than it covers. Now that its real
+                        # range is known it won't match again, so this ends.
+                        match = self._find_profile_for_freq(self._tune.freq_hz)
+                        if match is not None:
+                            self._pending_profile = match
+                        else:
+                            self._pending_is_tuning = False
+                            uncovered_mhz = self._tune.freq_hz / 1e6
                 elif self._has_user_tune and in_span:
-                    self._tune = TuneState(
-                        freq_hz=self._tune.freq_hz,
-                        mode=self._tune.mode,
-                        low_cut=self._tune.low_cut,
-                        high_cut=self._tune.high_cut,
-                        squelch_level=self._tune.squelch_level,
-                        profile_id=full_id,
-                        dmr_filter=self._tune.dmr_filter,
-                        audio_service_id=self._tune.audio_service_id,
-                        secondary_mod=self._tune.secondary_mod,
-                    )
+                    self._tune = replace(self._tune, profile_id=full_id)
                     self._dirty_tune = True
                 elif (
                     self._has_user_tune
@@ -775,17 +807,13 @@ class RadioController:
                     self._dirty_tune = True
                 else:
                     start_freq = self._config.get("start_freq", cf)
-                    start_mod = normalize_mode(str(self._config.get("start_mod", "USB"))) or self._tune.mode
-                    t = self._tune.with_freq(int(start_freq)).with_mode(start_mod)
-                    self._tune = TuneState(
-                        freq_hz=t.freq_hz,
-                        mode=t.mode,
-                        low_cut=t.low_cut,
-                        high_cut=t.high_cut,
-                        squelch_level=t.squelch_level,
-                        profile_id=full_id,
-                        dmr_filter=t.dmr_filter,
-                    )
+                    start_mod = str(self._config.get("start_mod", "USB"))
+                    t = self._tune.with_freq(int(start_freq)).with_decoder("")
+                    if start_mod in DECODERS:
+                        t = t.with_decoder(start_mod)
+                    else:
+                        t = t.with_mode(normalize_mode(start_mod) or t.mode)
+                    self._tune = replace(t, profile_id=full_id, audio_service_id=0)
                     self._dirty_tune = True
             if not hold_only:
                 snap_cfg = dict(self._config)
@@ -797,6 +825,8 @@ class RadioController:
         self._emit("config", snap_cfg)
         self._emit("profiles", snap_profiles)
         self._emit("tune", snap_tune)
+        if uncovered_mhz is not None:
+            self._emit("log", f"No profile on this receiver covers {uncovered_mhz:.4f} MHz")
 
     def _handle_profiles(self, items: list[dict[str, Any]]) -> None:
         with self._lock:

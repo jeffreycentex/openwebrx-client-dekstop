@@ -15,6 +15,7 @@ It follows the same architecture and UX conventions as `kiwisdr-remote-client`:
 ## Supported Modes
 - **Phase 1 (Analog & CW):** `AM`, `SAM`, `LSB`, `USB`, `CW`, `NFM`, `WFM`, `BCFM`
 - **Extensible Digital Voice (Server-Decoded):** Architecture supports server-advertised `DMR`, `YSF`, `D-Star`, and `M17` (`DvMetadata`, `dmr_filter`, dynamic mode registry) without needing local AMBE hardware.
+- **Message decoders (Server-Side):** `DECODERS` in `owrxremote/state.py` (`APRS`, `ACARS`, `VDL2`, `Meshtastic`, `MeshCore`). MeshCore packets arrive raw and are read in `owrxremote/meshcore.py`; keep it in step with `MeshCore.swift` in the iOS client.
 
 ## Conventions
 - License: GPL-3.0-or-later. All Python source files start with `# SPDX-License-Identifier: GPL-3.0-or-later`.
