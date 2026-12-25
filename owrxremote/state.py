@@ -8,8 +8,11 @@ Units:
 
 from __future__ import annotations
 
+import calendar
 from dataclasses import dataclass, field, replace
 import math
+import re
+import time
 from typing import Any
 
 
@@ -76,6 +79,30 @@ DEFAULT_BANDPASS: dict[str, tuple[int, int]] = {
     "YSF": (-6250, 6250),
     "DSTAR": (-3250, 3250),
     "M17": (-6250, 6250),
+}
+
+@dataclass(frozen=True)
+class Decoder:
+    """A message decoder that runs on the receiver, on top of a mode."""
+
+    label: str
+    mode: str
+    low_cut: int
+    high_cut: int
+    channels: tuple[int, ...]             # Common US channels, busiest first
+    # Works on the raw signal: the server uses its "empty" mode, without audio
+    # or a passband. The cuts then only show the channel's width.
+    raw: bool = False
+
+
+# OpenWebRX+ `secondary_mod` ID -> decoder. Needs from `owrx/modes.py`.
+DECODERS: dict[str, Decoder] = {
+    "packet": Decoder("APRS", "NFM", -6250, 6250, (144_390_000,)),
+    "acars": Decoder("ACARS", "AM", -6000, 6000, (131_550_000, 130_025_000, 129_125_000, 130_425_000, 130_450_000)),
+    "vdl2": Decoder("VDL2", "NFM", -12_500, 12_500, (136_650_000, 136_975_000, 136_700_000, 136_800_000)),
+    # LongFast, the default.
+    "meshtastic": Decoder("Meshtastic", "NFM", -125_000, 125_000, (906_875_000,), raw=True),
+    "meshcore": Decoder("MeshCore", "NFM", -31_250, 31_250, (910_525_000,), raw=True),
 }
 
 HD_AUDIO_MODES: frozenset[str] = frozenset({"WFM", "BCFM", "HDR"})
@@ -224,6 +251,41 @@ class ProfileInfo:
             return False
         return lo <= freq_hz <= hi
 
+    @property
+    def span(self) -> tuple[int, int] | None:
+        """The real range once visited, else one guessed from the name."""
+        lo, hi = self.min_freq, self.max_freq
+        if lo is not None and hi is not None:
+            return (lo, hi)
+        return estimate_span(self.name)
+
+
+def estimate_span(name: str) -> tuple[int, int] | None:
+    """Guess a profile's range from a name like 'Airband 128-133'."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)", name)
+    if m:
+        low, high = float(m[1]), float(m[2])
+        if low < high < 1_000_000:
+            # "AM Broadcast 530-1700" is in kHz, everything else in MHz.
+            khz = "khz" in name.lower() or (
+                re.search(r"\b(am|mw)\b", name.lower()) is not None and low >= 100 and high <= 1800
+            )
+            scale = 1e3 if khz else 1e6
+            return (int(low * scale), int(high * scale))
+    if "noaa" in name.lower():
+        return (162_400_000, 162_550_000)
+    m = re.search(r"(\d+(?:\.\d+)?)\s*MHz", name, re.IGNORECASE)
+    if m and float(m[1]) < 100_000:
+        mhz = float(m[1])
+        return (int((mhz - 1) * 1e6), int((mhz + 1) * 1e6))
+    return None
+
+
+def contains_well(span: tuple[int, int], freq_hz: int) -> bool:
+    """Inside, but not in the outer 5%, where receivers' filters fade signals."""
+    margin = (span[1] - span[0]) // 20
+    return span[0] + margin <= freq_hz <= span[1] - margin
+
 
 @dataclass(frozen=True)
 class Bookmark:
@@ -231,6 +293,12 @@ class Bookmark:
     freq_hz: int
     modulation: str = ""
     source: str = ""
+
+    @property
+    def decoder(self) -> str:
+        """The `secondary_mod` this bookmark starts, or ''."""
+        mod = self.modulation.lower()
+        return mod if mod in DECODERS else ""
 
 
 @dataclass(frozen=True)
@@ -251,18 +319,31 @@ class DvMetadata:
 
 @dataclass(frozen=True)
 class PacketMessage:
-    """Normalized Packet/APRS message from OpenWebRX+ `secondary_demod`."""
+    """Normalized decoder message from OpenWebRX+ `secondary_demod`."""
 
     timestamp_utc: str
     freq_hz: int
-    mode: str                             # e.g. 'APRS', 'AIS', 'SONDE'
-    source: str = ""
+    mode: str                             # 'APRS', 'AIS', 'SONDE', 'ACARS', 'VDL2', 'Meshtastic', 'MeshCore'
+    source: str = ""                      # Callsign, node, or an aircraft's tail number
     destination: str = ""
     path: str = ""
     lat: float | None = None
     lon: float | None = None
     comment: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+    flight: str = ""                      # ACARS and VDL2 only
+    kind: str = ""                        # Message type; not for APRS
+
+    def is_repeat(self, other: "PacketMessage") -> bool:
+        """Mesh nodes repeat each other's packets, so one arrives by several routes."""
+        def seconds(stamp: str) -> int:
+            return calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+
+        return (
+            bool(self.source)
+            and all(getattr(self, f) == getattr(other, f) for f in ("mode", "kind", "source", "comment", "destination"))
+            and abs(seconds(self.timestamp_utc) - seconds(other.timestamp_utc)) < 60
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -275,7 +356,19 @@ class PacketMessage:
             "lat": self.lat,
             "lon": self.lon,
             "comment": self.comment,
+            "flight": self.flight,
+            "kind": self.kind,
         }
+
+
+@dataclass(frozen=True)
+class HdImage:
+    """A picture sent over HD Radio: the station's logo or the song's art."""
+
+    data: bytes
+    is_logo: bool = False
+    freq_hz: int | None = None
+    program: int | None = None
 
 
 @dataclass(frozen=True)
@@ -288,11 +381,29 @@ class TuneState:
     profile_id: str = ""
     dmr_filter: int = 3                   # bit 0 = TS1, bit 1 = TS2 (3 = both)
     audio_service_id: int = 0             # HD Radio / DAB program selector (0 = HD1)
-    secondary_mod: str = ""               # e.g. 'packet' for server-side APRS/Packet
+    secondary_mod: str = ""               # Message decoder: a DECODERS key, or ''
 
     @property
     def passband(self) -> int:
         return max(0, int(self.high_cut - self.low_cut))
+
+    @property
+    def is_raw(self) -> bool:
+        d = DECODERS.get(self.secondary_mod)
+        return d is not None and d.raw
+
+    def with_decoder(self, decoder: str) -> "TuneState":
+        """Switch the message decoder, along with the mode and passband it needs.
+        Turning one off restores the mode's own passband."""
+        if decoder == self.secondary_mod:
+            return self
+        d = DECODERS.get(decoder)
+        if d is not None:
+            return replace(self, secondary_mod=decoder, mode=d.mode, low_cut=d.low_cut, high_cut=d.high_cut)
+        if self.secondary_mod in DECODERS:
+            lo, hi = DEFAULT_BANDPASS[self.mode]
+            return replace(self, secondary_mod=decoder, low_cut=lo, high_cut=hi)
+        return replace(self, secondary_mod=decoder)
 
     def with_freq(self, hz: float) -> "TuneState":
         if not math.isfinite(hz) or hz < MIN_FREQ_HZ:

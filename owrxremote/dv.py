@@ -13,9 +13,9 @@ from collections import deque
 from dataclasses import dataclass
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
-from .state import DvMetadata
+from .state import DvMetadata, HdImage
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,52 @@ class DvLogEntry:
             "alias": self.alias,
             "mode": self.mode,
         }
+
+
+class HdArtTracker:
+    """Picks the picture to show on HD Radio: the song's art, or else the station's logo."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._reset()
+
+    def _reset(self) -> None:
+        self._logo: HdImage | None = None
+        self._art: HdImage | None = None
+        self._next_art: HdImage | None = None
+        self._art_time = 0.0
+        self._song: tuple[str, str] | None = None
+
+    @property
+    def image(self) -> HdImage | None:
+        with self._lock:
+            return self._art or self._logo
+
+    def clear(self) -> None:
+        with self._lock:
+            self._reset()
+
+    def add(self, image: HdImage) -> None:
+        with self._lock:
+            if image.is_logo:
+                self._logo = image
+            elif self._art is not None and self._art != image:
+                # Stations seem to send the next song's art during this one.
+                self._next_art = image
+            else:
+                self._art = image
+                self._art_time = self._clock()
+
+    def song(self, title: str, artist: str) -> None:
+        """Art belongs to one song, but may arrive just ahead of the new title."""
+        with self._lock:
+            song = (title, artist)
+            if self._song is not None and self._song != song:
+                if self._next_art is not None or self._clock() - self._art_time > 15:
+                    self._art = self._next_art
+                self._next_art = None
+            self._song = song
 
 
 class DvTracker:

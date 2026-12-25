@@ -183,6 +183,102 @@ class GuiSmokeTests(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_decoders_messages_artwork_and_bookmarks(self) -> None:
+        from PySide6.QtCore import QBuffer, QByteArray, QPointF
+        from PySide6.QtGui import QColor, QImage
+        from owrxremote.protocol import parse_packet_message
+        from owrxremote.state import Bookmark, DvMetadata, HdImage, ModeSpec, ProfileInfo
+        with tempfile.TemporaryDirectory() as directory:
+            gui, window, settings = self._make_window(directory)
+            try:
+                window.show()
+                service = window.service
+
+                # Decoder buttons follow what the receiver offers; a raw one uses no mode.
+                window._handle_event("modes", [ModeSpec("acars", "ACARS"), ModeSpec("meshcore", "MeshCore")])
+                self.assertTrue(window._decoder_buttons["packet"].isHidden())
+                self.assertFalse(window._decoder_buttons["acars"].isHidden())
+                window._decoder_buttons["meshcore"].click()
+                self.app.processEvents()
+                self.assertEqual(service.radio.tune.secondary_mod, "meshcore")
+                self.assertFalse(any(b.isChecked() for b in window._mode_buttons.values()))
+                self.assertFalse(window._bw_spin.isEnabled())
+                self.assertEqual(window._channel_combo.currentData(), "meshcore")
+                window._mode_buttons["AM"].click()
+                self.app.processEvents()
+                self.assertEqual((service.radio.tune.mode, service.radio.tune.secondary_mod), ("AM", ""))
+                self.assertFalse(window._decoder_buttons["meshcore"].isChecked())
+
+                # A late message from the previous mode doesn't open the voice box.
+                window._handle_event("dv_metadata", DvMetadata("RDS", active=True))
+                self.assertTrue(window._dv_box.isHidden())
+
+                # Channel buttons tune and start; a second click stops.
+                window._channel_combo.setCurrentIndex(window._channel_combo.findData("acars"))
+                window._channel_buttons[0].click()
+                self.app.processEvents()
+                self.assertEqual((service.radio.tune.freq_hz, service.radio.tune.secondary_mod), (131_550_000, "acars"))
+                self.assertTrue(window._channel_buttons[0].isChecked())
+                window._channel_buttons[0].click()
+                self.app.processEvents()
+                self.assertEqual(service.radio.tune.secondary_mod, "")
+
+                # Messages: one line in the table, all of it below, and safe to open in a spreadsheet.
+                service._on_radio_event("packet", parse_packet_message({
+                    "mode": "ACARS", "aircraft": "N1", "flight": "UA1", "message": "=1+1\r\nline 2",
+                    "lat": 29.5, "lon": -98.1, "freq": 131_550_000}))
+                self.app.processEvents()
+                self.assertEqual(window._pkt_table.item(0, 3).text(), "UA1 · N1")
+                self.assertEqual(window._pkt_table.item(0, 6).text(), "=1+1 line 2")
+                window._pkt_table.selectRow(0)
+                self.assertIn("line 2", window._pkt_detail.toPlainText().splitlines())
+                self.assertTrue(window._pkt_map_btn.isEnabled())
+                self.assertIn("mlat=29.5", gui.map_url(window._selected_packet()).toString())
+                exported = Path(directory) / "messages.csv"
+                with patch.object(gui.QFileDialog, "getSaveFileName", return_value=(str(exported), "")):
+                    window._on_export_packet_csv()
+                self.assertIn("'=1+1", exported.read_text(encoding="utf-8"))
+                self.assertIn(",-98.1,", exported.read_text(encoding="utf-8"))
+
+                # MeshCore channels are saved, including an empty list.
+                for text, expected in (("bot\n#bot\n\n Austin ", ["#bot", "#Austin"]), ("", [])):
+                    with patch.object(gui.QInputDialog, "getMultiLineText", return_value=(text, True)):
+                        window._edit_mesh_channels()
+                    self.assertEqual(window._mesh_channels, expected)
+                    settings.sync()
+                    window._load_settings()
+                    self.assertEqual(window._mesh_channels, expected)
+
+                # Artwork is scaled; junk is ignored.
+                picture = QImage(400, 200, QImage.Format_RGB32)
+                picture.fill(QColor("red"))
+                data = QByteArray()
+                buffer = QBuffer(data)
+                buffer.open(QBuffer.WriteOnly)
+                picture.save(buffer, "PNG")
+                window._handle_event("hd_art", HdImage(bytes(data)))
+                self.assertEqual((window._hd_art_lbl.pixmap().width(), window._hd_art_lbl.pixmap().height()), (72, 36))
+                window._handle_event("hd_art", HdImage(b"junk"))
+                self.assertTrue(window._hd_art_lbl.isHidden())
+
+                # A shared SDR name is left out of the profile list.
+                window._handle_event("profiles", [ProfileInfo("s|a", "RSP Air"), ProfileInfo("s|b", "RSP Mesh")])
+                self.assertEqual(window._profile_combo.itemText(1), "Mesh")
+
+                # Waterfall labels: the leftmost wins, and a click starts the bookmark's decoder.
+                view = window._wf_view
+                window._wf_model.push_line(__import__("numpy").zeros(256, dtype="float32"), 131_000_000, 2_000_000)
+                view.set_bookmarks([
+                    Bookmark("ACARS primary", 131_550_000, "acars"), Bookmark("Overlapped", 131_551_000, "am")])
+                view.grab()
+                self.assertEqual([bm.name for _, bm in view._labels], ["ACARS primary"])
+                self.assertIsNotNone(view._label_at(QPointF(view._labels[0][0].center())))
+                view.bookmarkRequested.emit(view._labels[0][1])
+                self.app.processEvents()
+                self.assertEqual((service.radio.tune.freq_hz, service.radio.tune.secondary_mod), (131_550_000, "acars"))
+            finally:
+                window.close()
+
 
 if __name__ == "__main__":
     unittest.main()

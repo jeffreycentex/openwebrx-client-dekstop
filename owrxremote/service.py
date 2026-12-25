@@ -21,11 +21,13 @@ from typing import Any, Callable
 
 from . import __version__
 from .commands import CommandQueue, command
-from .dv import DvTracker
+from .dv import DvTracker, HdArtTracker
 from .radio import BUSY, CONNECTED, FAILED, IDLE, RadioController
 from .sinks import SoundCardSink, default_recording_name, make_file_sink
 from .state import (
+    DECODERS,
     MIN_FREQ_HZ,
+    HdImage,
     ServerSpec,
     TuneState,
     normalize_mode,
@@ -34,6 +36,7 @@ from .state import (
 log = logging.getLogger(__name__)
 
 TICK_SECONDS = 0.5
+PACKET_LOG_LIMIT = 500
 _SAFE = re.compile(r"[^A-Za-z0-9._+-]+")
 
 
@@ -76,7 +79,10 @@ class OwrxService:
         self._rec_max: float | None = None
         self._state_cv = threading.Condition()
         self.dv = DvTracker()
-        self._packets: deque = deque(maxlen=200)
+        self._packets: deque = deque(maxlen=PACKET_LOG_LIMIT)
+        self.hd_art = HdArtTracker()
+        self._hd_shown: HdImage | None = None
+        self._hd_tuned: tuple[int, str, int] | None = None
 
         self.radio = RadioController(
             on_event=self._on_radio_event,
@@ -99,7 +105,25 @@ class OwrxService:
         if kind == "state":
             with self._state_cv:
                 self._state_cv.notify_all()
+            if payload[0] != CONNECTED:
+                self.hd_art.clear()
+        elif kind == "tune":
+            tuned = (payload.freq_hz, payload.mode, payload.audio_service_id)
+            if tuned != self._hd_tuned:
+                self._hd_tuned = tuned
+                self.hd_art.clear()
+        elif kind == "hd_image":
+            # One for the previous station or program may still be on its way.
+            tune = self.radio.tune
+            if (
+                tune.mode == "HDR"
+                and payload.program in (None, tune.audio_service_id)
+                and (payload.freq_hz is None or abs(payload.freq_hz - tune.freq_hz) < 100_000)
+            ):
+                self.hd_art.add(payload)
         elif kind == "dv_metadata":
+            if payload.protocol == "HDR":
+                self.hd_art.song(payload.alias, payload.target)
             entry = self.dv.update(payload, self.radio.tune.freq_hz)
             if entry is not None:
                 try:
@@ -107,11 +131,22 @@ class OwrxService:
                 except Exception:
                     log.exception("service event callback failed for dv_log_entry")
         elif kind == "packet":
+            # The receiver already drops Meshtastic's repeats.
+            if payload.mode == "MeshCore" and any(payload.is_repeat(p) for p in list(self._packets)[:20]):
+                return
             self._packets.appendleft(payload)
-        try:
-            self._on_event(kind, payload)
-        except Exception:
-            log.exception("service event callback failed for %s", kind)
+        if kind != "hd_image":
+            try:
+                self._on_event(kind, payload)
+            except Exception:
+                log.exception("service event callback failed for %s", kind)
+        shown = self.hd_art.image
+        if shown is not self._hd_shown:
+            self._hd_shown = shown
+            try:
+                self._on_event("hd_art", shown)
+            except Exception:
+                log.exception("service event callback failed for hd_art")
 
     # ------------------------------------------------------------------
     # Periodic ticker (recording max_seconds enforcement)
@@ -229,18 +264,15 @@ class OwrxService:
             if not isinstance(freq_hz, (int, float)) or not math.isfinite(freq_hz) or freq_hz < MIN_FREQ_HZ:
                 raise ApiError("bad_request", "invalid frequency", 400)
             target = target.with_freq(freq_hz)
+            if target.freq_hz != cur.freq_hz:
+                # Another HD Radio station may not have the same programs.
+                target = dataclasses.replace(target, audio_service_id=0)
 
-        # If enabling Packet/APRS without explicit mode/passband, default to NFM ±6250 Hz
+        # A decoder brings its own mode and passband; choosing a mode turns it off.
         if secondary_mod is not None:
-            sec = str(secondary_mod).strip().lower()
-            if sec == "packet":
-                if mode is None:
-                    mode = "NFM"
-                if low_cut is None and high_cut is None and passband is None:
-                    low_cut, high_cut = -6250, 6250
-                if squelch_level is None:
-                    squelch_level = -150.0
-            target = dataclasses.replace(target, secondary_mod=sec)
+            target = target.with_decoder(str(secondary_mod).strip().lower())
+        elif mode is not None:
+            target = target.with_decoder("")
 
         if mode is not None:
             if normalize_mode(mode, allow_dv=True) is None:
@@ -249,7 +281,8 @@ class OwrxService:
                 target = target.with_mode(mode, low_cut=low_cut, high_cut=high_cut, passband=passband)
             except ValueError as e:
                 raise ApiError("bad_request", str(e), 400)
-            if target.mode != "NFM" and target.secondary_mod == "packet":
+            decoder = DECODERS.get(target.secondary_mod)
+            if decoder is not None and decoder.mode != target.mode:
                 target = dataclasses.replace(target, secondary_mod="")
         elif low_cut is not None or high_cut is not None or passband is not None:
             try:
@@ -281,6 +314,10 @@ class OwrxService:
     @command
     def set_server_nr(self, enabled: bool, threshold: int = 0) -> None:
         self.radio.set_server_nr(enabled, threshold)
+
+    @command
+    def set_mesh_channels(self, hashtags: list[str]) -> None:
+        self.radio.set_mesh_channels(hashtags)
 
     @command
     def set_audio_bandpass(self, enabled: bool, center: int, width: int) -> None:

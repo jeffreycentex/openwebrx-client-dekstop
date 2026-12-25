@@ -176,6 +176,15 @@ def _recv_ws_frame(sock: socket.socket, buf: bytearray) -> tuple[int, bytes]:
     return opcode, payload
 
 
+# `secondary_demod` values sent while each decoder runs. Real messages, shortened.
+DECODER_MESSAGES: dict[str, dict[str, Any]] = {
+    "acars": {"mode": "ACARS", "type": "Free Text", "aircraft": "N436UA", "flight": "UA2135",
+              "message": "GATE B12", "freq": 131_550_000},
+    "meshcore": {"mode": "LORA", "freq": 910_525_000, "crc": 1,
+                 "payload": "FUIBAgMEEayFnThvAh6MIVcAK2rDt2HAjFvk4nYcYrJGT9nd9CLNP9M="},
+}
+
+
 class FakeOwrxServer:
     """In-process fake OpenWebRX+ WebSocket server for deterministic testing."""
 
@@ -265,6 +274,7 @@ class FakeOwrxServer:
             {"modulation": "bcfm", "name": "BCFM", "type": "analog", "requirements": [], "squelch": True, "ifRate": 192000},
             {"modulation": "packet", "name": "Packet", "type": "digimode", "underlying": ["nfm"], "requirements": ["packet"], "squelch": False, "bandpass": {"low_cut": -6250, "high_cut": 6250}},
         ]
+        modes.extend({"modulation": m, "name": m, "type": "digimode", "squelch": False} for m in DECODER_MESSAGES)
         if self.enable_dv_modes:
             modes.extend([
                 {"modulation": "dmr", "name": "DMR", "type": "analog", "requirements": ["digital_voice_digiham"], "squelch": False, "bandpass": {"low_cut": -6250, "high_cut": 6250}},
@@ -450,6 +460,12 @@ class FakeOwrxServer:
                                     "lon": -97.7431,
                                     "comment": "Mobile in Austin",
                                 },
+                            })
+
+                        # 6. The other message decoders
+                        if tick % 2 == 0 and state.get("secondary_mod") in DECODER_MESSAGES:
+                            self._send_json(conn, send_lock, {
+                                "type": "secondary_demod", "value": DECODER_MESSAGES[state["secondary_mod"]],
                             })
 
                         time.sleep(0.03)
