@@ -156,6 +156,19 @@ def resolve_device(key):
     return None
 
 
+def default_output_device_key():
+    """Key (as in list_output_devices) of the system's default output device, or None."""
+    if not HAVE_SOUNDDEVICE:
+        return None
+    try:
+        dev = sd.query_devices(kind="output")
+        api = sd.query_hostapis(dev["hostapi"])["name"]
+    except Exception as e:
+        log.debug("could not query default output device: %s", e)
+        return None
+    return "%s|%s" % (dev["name"], api)
+
+
 def guess_virtual_cable(devices):
     needles = ("cable input", "vb-audio", "blackhole", "openwebrx", "loopback", "virtual", "null")
     for key, label in devices:

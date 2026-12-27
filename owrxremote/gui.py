@@ -18,7 +18,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from PySide6.QtCore import QBuffer, QByteArray, QObject, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, QUrlQuery, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QObject, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, QUrlQuery, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -75,7 +75,7 @@ from .meshcore import DEFAULT_HASHTAGS, normalize_hashtag
 from .radio import CONNECTED, IDLE
 from .rigctld import RigctldServer
 from .service import PACKET_LOG_LIMIT, OwrxService, default_record_dir
-from .sinks import HAVE_PYAV, HAVE_SOUNDDEVICE, list_output_devices, sounddevice_error
+from .sinks import HAVE_PYAV, HAVE_SOUNDDEVICE, default_output_device_key, list_output_devices, sounddevice_error
 from .state import (
     ALL_MODES,
     ANALOG_MODES,
@@ -282,6 +282,34 @@ def parse_quick_tune_with_problems(text: str) -> tuple[list[tuple[str, float, st
 def parse_quick_tune_lines(text: str) -> list[tuple[str, float, str | None]]:
     """Parse quicktune.txt entries: 'Name, freq_mhz[, mode]'."""
     return parse_quick_tune_with_problems(text)[0]
+
+
+class FreqSpinBox(QDoubleSpinBox):
+    """Frequency entry that selects its whole text when clicked, so a new value can be typed at once.
+
+    The first click after the box gained focus, or after a value was committed with Enter,
+    selects everything; a further click places the cursor for editing as usual.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._select_on_click = True
+        self.lineEdit().installEventFilter(self)
+        self.editingFinished.connect(self._arm_select)
+
+    def _arm_select(self) -> None:
+        self._select_on_click = True
+
+    def focusOutEvent(self, event) -> None:
+        self._select_on_click = True
+        super().focusOutEvent(event)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.lineEdit() and event.type() == QEvent.MouseButtonRelease and self._select_on_click:
+            self._select_on_click = False
+            if not self.lineEdit().hasSelectedText():   # leave a drag-selection alone
+                QTimer.singleShot(0, self.selectAll)
+        return super().eventFilter(obj, event)
 
 
 class MainWindow(QMainWindow):
@@ -534,7 +562,7 @@ class MainWindow(QMainWindow):
 
         # Big bold MHz frequency readout flanked by large − / + step buttons + Step selector
         row = QHBoxLayout()
-        self._freq_spin = QDoubleSpinBox()
+        self._freq_spin = FreqSpinBox()
         self._freq_spin.setDecimals(6)
         self._freq_spin.setRange(0.001, 2000.0)
         self._freq_spin.setSuffix(" MHz")
@@ -1676,10 +1704,12 @@ class MainWindow(QMainWindow):
 
     def _on_gain_changed(self, slot: int, val: int, lbl: QLabel) -> None:
         lbl.setText(f"{val}%")
+        self._save_play_slot(slot)
         if self._play_cbs[slot].isChecked():
             self._apply_play_slot(slot)
 
     def _apply_play_slot(self, slot: int) -> None:
+        self._save_play_slot(slot)
         if not self._play_cbs[slot].isChecked():
             self.service.set_play_device(slot, None)
             return
@@ -1920,6 +1950,40 @@ class MainWindow(QMainWindow):
         if rec_dir:
             self._rec_dir_edit.setText(rec_dir)
         self._set_mesh_channels(str(self._settings.value("mesh_channels", "\n".join(DEFAULT_HASHTAGS)) or ""))
+        self._load_audio_settings()
+
+    def _load_audio_settings(self) -> None:
+        """Restore both "Play to" slots. On first run, play to the system default output device."""
+        s = self._settings
+        first_run = s.value("play_device0") is None
+        for slot, (cb, combo, slider) in enumerate(zip(self._play_cbs, self._play_combos, self._play_sliders)):
+            key = s.value(f"play_device{slot}")
+            if first_run and slot == 0:
+                key = default_output_device_key()
+            idx = combo.findData(key) if key else -1
+            if idx >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+            gain = max(slider.minimum(), min(slider.maximum(), s.value(f"play_gain{slot}", 100, type=int)))
+            slider.blockSignals(True)
+            slider.setValue(gain)
+            slider.blockSignals(False)
+            self._play_gain_lbls[slot].setText(f"{gain}%")
+            enabled = (first_run and slot == 0) or s.value(f"play_enabled{slot}", False, type=bool)
+            # Only turn a slot on if its saved device is present now; otherwise sound would go somewhere unexpected.
+            if enabled and idx >= 0 and cb.isEnabled():
+                cb.setChecked(True)
+
+    def _save_play_slot(self, slot: int) -> None:
+        # Saved as the user changes things (not at quit), so a device missing at startup keeps its saved choice.
+        key = self._play_combos[slot].currentData()
+        if not key:
+            return
+        s = self._settings
+        s.setValue(f"play_device{slot}", key)
+        s.setValue(f"play_enabled{slot}", self._play_cbs[slot].isChecked())
+        s.setValue(f"play_gain{slot}", self._play_sliders[slot].value())
 
     def closeEvent(self, event) -> None:
         history = [self._server_combo.itemText(i) for i in range(self._server_combo.count())]
