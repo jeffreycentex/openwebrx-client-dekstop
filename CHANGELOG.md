@@ -2,6 +2,11 @@
 
 All notable changes to OpenWebRX+ Remote will be documented in this file.
 
+## 0.2.1-dev — 2026-12-27
+
+- **Audio output:** Each **Play to** slot keeps its device, on/off state and gain between runs. On first run, playback is on to the system's default output. A saved device that is missing at startup leaves its slot off and keeps the choice for next time.
+- **Frequency entry:** Clicking the frequency selects the whole value, so a new one can be typed straight away. Another click places the cursor as before.
+
 ## 0.2.0-dev — 2026-12-24
 
 - **Message decoders:** Added `ACARS`, `VDL2`, `Meshtastic`, and `MeshCore` next to `APRS`, in a new **Decode** row on the Listen tab. The **Packet** tab is now **Messages**, with channel buttons, a full-text view, map links, and up to 500 messages. MeshCore reads Public and an editable list of hashtag channels.
