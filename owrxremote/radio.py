@@ -11,8 +11,10 @@ may acquire. All emitted events are observational and non-blocking.
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import logging
+import queue
 import socket
 import ssl
 import threading
@@ -76,6 +78,69 @@ DEAD_CONNECTION_TIMEOUT_S = 15.0
 PROFILE_SWITCH_PENALTY_WINDOW_S = 10.0
 PROFILE_SWITCH_SAFE_CEILING = 24.0
 MAX_GAP_SILENCE_S = 30.0 * 60.0
+AUDIO_RING_SECONDS = 60.0
+MAX_AUDIO_STREAMS = 4
+
+
+class _AudioRing:
+    """Thread-safe bounded 60-second mono int16 PCM ring buffer."""
+
+    def __init__(self, max_seconds: float = AUDIO_RING_SECONDS) -> None:
+        self._max_seconds = float(max_seconds)
+        self._lock = threading.Lock()
+        self._rate: int | None = None
+        self._chunks: deque[bytes] = deque()
+        self._total_samples: int = 0
+
+    def push(self, pcm_bytes: bytes, rate: int) -> None:
+        if not pcm_bytes:
+            return
+        n = len(pcm_bytes) // 2
+        with self._lock:
+            if self._rate != rate:
+                self._rate = rate
+                self._chunks.clear()
+                self._total_samples = 0
+            self._chunks.append(pcm_bytes)
+            self._total_samples += n
+            max_samples = int(self._max_seconds * rate)
+            while self._total_samples > max_samples and self._chunks:
+                dropped = self._chunks.popleft()
+                self._total_samples -= len(dropped) // 2
+
+    def read_recent(self, seconds: float) -> tuple[int, bytes]:
+        with self._lock:
+            if self._rate is None or not self._chunks:
+                return 0, b""
+            rate = self._rate
+            want_bytes = int(round(seconds * rate)) * 2
+            if want_bytes <= 0:
+                return rate, b""
+            collected: list[bytes] = []
+            got = 0
+            for chunk in reversed(self._chunks):
+                collected.append(chunk)
+                got += len(chunk)
+                if got >= want_bytes:
+                    break
+            collected.reverse()
+            raw = b"".join(collected)
+            if len(raw) > want_bytes:
+                raw = raw[-want_bytes:]
+            return rate, raw
+
+    def clear(self) -> None:
+        with self._lock:
+            self._chunks.clear()
+            self._total_samples = 0
+            self._rate = None
+
+
+def _to_mono_int16_bytes(samples: np.ndarray) -> bytes:
+    if samples.ndim == 2:
+        mono = np.rint(samples.astype(np.float32).mean(axis=1)).clip(-32768, 32767).astype("<i2")
+        return mono.tobytes()
+    return np.asarray(samples, dtype="<i2").tobytes()
 
 
 class RadioController:
@@ -120,6 +185,7 @@ class RadioController:
         self._config: dict[str, Any] = {}
         self._profiles: dict[str, ProfileInfo] = {}
         self._profile_order: list[str] = []
+        self._profiles_received: bool = False
         self._modes: dict[str, ModeSpec] = {}
         self._bookmarks: list[Bookmark] = []
         self._smeter_db: float | None = None
@@ -135,6 +201,7 @@ class RadioController:
         self._pending_is_tuning = False         # we picked it to reach a frequency, not the user
         self._mesh_channels = meshcore.hashtag_channels(meshcore.DEFAULT_HASHTAGS)
         self._awaiting_profile_config: str | None = None
+        self._awaiting_profile_since: float = 0.0
         self._pending_center_freq: int | None = None
         self._last_profile_switch_t: float = -1e9
         self._profile_switch_score: float = 0.0
@@ -147,11 +214,15 @@ class RadioController:
 
         # Audio sinks (two playback outputs + one recording sink)
         self._play_sinks: list[Any] = [None, None]
+        self._muted: bool = False
         self._rec_sink: Any = None
         self._rec_gap_start: float | None = None
         self._rec_gap_seconds: float = 0.0
         self._rec_waiting: bool = False
         self._raw_audio_tap: Callable[[np.ndarray, int], None] | None = None
+        self._raw_ring = _AudioRing(AUDIO_RING_SECONDS)
+        self._dsp_ring = _AudioRing(AUDIO_RING_SECONDS)
+        self._audio_subs: list[tuple[queue.Queue[tuple[int, bytes] | None], bool]] = []
 
     # ------------------------------------------------------------------
     # Properties (thread-safe snapshots)
@@ -198,6 +269,11 @@ class RadioController:
             return [self._profiles[pid] for pid in self._profile_order if pid in self._profiles]
 
     @property
+    def profiles_received(self) -> bool:
+        with self._lock:
+            return self._profiles_received
+
+    @property
     def modes(self) -> list[ModeSpec]:
         with self._lock:
             return list(self._modes.values())
@@ -224,6 +300,16 @@ class RadioController:
         with self._lock:
             return self._active_rate
 
+    @property
+    def current_profile_id(self) -> str:
+        with self._lock:
+            return self._current_profile_full_id()
+
+    @property
+    def mesh_channels(self) -> list[str]:
+        with self._lock:
+            return [meshcore.PUBLIC.name] + [ch.name for ch in self._mesh_channels]
+
     def set_waterfall_callback(self, cb: Callable[[np.ndarray, int, int], None] | None) -> None:
         with self._lock:
             self._on_waterfall = cb
@@ -245,6 +331,7 @@ class RadioController:
             self._config.clear()
             self._profiles.clear()
             self._profile_order.clear()
+            self._profiles_received = False
             self._modes.clear()
             self._bookmarks.clear()
             self._smeter_db = None
@@ -346,6 +433,82 @@ class RadioController:
     def set_audio_notch(self, enabled: bool, center: int, width: int) -> None:
         with self._lock:
             self._audio_notch = (bool(enabled), int(center), int(width))
+
+    def dsp_status(self) -> dict[str, Any]:
+        with self._lock:
+            bp_en, bp_c, bp_w = self._audio_bp
+            n_en, n_c, n_w = self._audio_notch
+            nr_en, nr_thr = self._server_nr
+        return {
+            "bandpass_enabled": bp_en,
+            "bandpass_center": bp_c,
+            "bandpass_width": bp_w,
+            "notch_enabled": n_en,
+            "notch_center": n_c,
+            "notch_width": n_w,
+            "nr": nr_en,
+            "nr_threshold": nr_thr,
+        }
+
+    @property
+    def muted(self) -> bool:
+        with self._lock:
+            return self._muted
+
+    def set_muted(self, muted: bool) -> bool:
+        with self._lock:
+            self._muted = bool(muted)
+            return self._muted
+
+    def recent_audio(self, seconds: float, *, raw: bool = False) -> tuple[int, bytes]:
+        ring = self._raw_ring if raw else self._dsp_ring
+        return ring.read_recent(seconds)
+
+    def subscribe_audio(self, *, raw: bool = False) -> queue.Queue[tuple[int, bytes] | None]:
+        with self._lock:
+            if len(self._audio_subs) >= MAX_AUDIO_STREAMS:
+                raise RuntimeError(f"maximum of {MAX_AUDIO_STREAMS} concurrent audio streams reached")
+            q: queue.Queue[tuple[int, bytes] | None] = queue.Queue(maxsize=64)
+            self._audio_subs.append((q, bool(raw)))
+            return q
+
+    def unsubscribe_audio(self, q: queue.Queue[tuple[int, bytes] | None]) -> None:
+        with self._lock:
+            self._audio_subs = [(sub, r) for sub, r in self._audio_subs if sub is not q]
+
+    def close_audio_streams(self) -> None:
+        with self._lock:
+            subs = list(self._audio_subs)
+            self._audio_subs.clear()
+        for q, _ in subs:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+
+    def _push_audio_subs(self, rate: int, pcm_bytes: bytes, *, raw: bool) -> None:
+        with self._lock:
+            subs = [q for q, is_raw in self._audio_subs if is_raw == raw]
+        for q in subs:
+            try:
+                q.put_nowait((rate, pcm_bytes))
+            except queue.Full:
+                # Drop oldest frame so slow HTTP clients never stall radio audio
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait((rate, pcm_bytes))
+                except queue.Full:
+                    pass
 
     # ------------------------------------------------------------------
     # Audio & recording sinks
@@ -681,6 +844,7 @@ class RadioController:
                 with self._lock:
                     self._pending_profile = None
                     self._awaiting_profile_config = pending_prof
+                    self._awaiting_profile_since = now
                 self._last_profile_switch_t = now
                 self._profile_switch_score = projected
                 self._profile_switch_warned = False
@@ -691,9 +855,13 @@ class RadioController:
                 self._emit("log", "Delaying profile switch to respect OpenWebRX+ rate limit")
             return False
 
-        # Hold dspcontrol while waiting for the new profile's center_freq config message.
+        # Hold dspcontrol while waiting for the new profile's center_freq config message,
+        # but expire after 5 s so a rejected/ignored profile switch never wedges tuning.
         if awaiting_prof is not None:
-            return False
+            if (self._clock() - self._awaiting_profile_since) < 5.0:
+                return False
+            with self._lock:
+                self._awaiting_profile_config = None
 
         if pending_cf is not None:
             with self._lock:
@@ -845,6 +1013,7 @@ class RadioController:
                     samp_rate=prev.samp_rate if prev else None,
                 )
             self._profile_order = new_order
+            self._profiles_received = True
             snap = [self._profiles[k] for k in self._profile_order]
         self._emit("profiles", snap)
 
@@ -898,6 +1067,7 @@ class RadioController:
             bp_cfg = self._audio_bp
             notch_cfg = self._audio_notch
             play_sinks = list(self._play_sinks)
+            muted = self._muted
             rec_sink = self._rec_sink
             tap = self._raw_audio_tap
             rate_changed = self._active_rate != rate
@@ -914,6 +1084,10 @@ class RadioController:
             except Exception:
                 log.exception("raw audio tap failed")
 
+        raw_pcm = _to_mono_int16_bytes(samples)
+        self._raw_ring.push(raw_pcm, rate)
+        self._push_audio_subs(rate, raw_pcm, raw=True)
+
         # Local SciPy filters (bandpass + manual notch)
         try:
             samples = self._bp_filter.process(samples, rate, bp_cfg)
@@ -924,16 +1098,21 @@ class RadioController:
         except ValueError:
             pass
 
-        # Playback sinks
-        for sink in play_sinks:
-            if sink is None:
-                continue
-            try:
-                if rate_changed:
-                    sink.set_input_rate(rate)
-                sink.write(samples)
-            except Exception as e:
-                log.warning("playback sink write failed: %s", e)
+        dsp_pcm = _to_mono_int16_bytes(samples)
+        self._dsp_ring.push(dsp_pcm, rate)
+        self._push_audio_subs(rate, dsp_pcm, raw=False)
+
+        # Playback sinks (muted skips local speakers without affecting recording or streams)
+        if not muted:
+            for sink in play_sinks:
+                if sink is None:
+                    continue
+                try:
+                    if rate_changed:
+                        sink.set_input_rate(rate)
+                    sink.write(samples)
+                except Exception as e:
+                    log.warning("playback sink write failed: %s", e)
 
         # Recording sink (with silence gap-fill on reconnect)
         if rec_sink is not None:

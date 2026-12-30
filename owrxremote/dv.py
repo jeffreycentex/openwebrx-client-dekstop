@@ -28,9 +28,11 @@ class DvLogEntry:
     target: str
     alias: str
     mode: str
+    seq: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "seq": self.seq,
             "timestamp_utc": self.timestamp_utc,
             "freq_hz": self.freq_hz,
             "protocol": self.protocol,
@@ -96,6 +98,7 @@ class DvTracker:
         self._latest: DvMetadata | None = None
         self._dmr_slots: dict[int, DvMetadata] = {}
         self._entries: deque[DvLogEntry] = deque(maxlen=max_entries)
+        self._seq: int = 0
         # (protocol, slot) -> (source, target, active) for deduplication
         self._last_key: dict[tuple[str, int | None], tuple[str, str]] = {}
 
@@ -123,6 +126,7 @@ class DvTracker:
                 sig = (meta.source, meta.target)
                 if self._last_key.get(key) != sig:
                     self._last_key[key] = sig
+                    self._seq += 1
                     new_entry = DvLogEntry(
                         timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         freq_hz=int(freq_hz),
@@ -132,6 +136,7 @@ class DvTracker:
                         target=meta.target,
                         alias=meta.alias,
                         mode=meta.mode,
+                        seq=self._seq,
                     )
                     self._entries.appendleft(new_entry)
             else:
@@ -153,6 +158,7 @@ class DvTracker:
                 for s, m in sorted(self._dmr_slots.items())
             }
             return {
+                "seq": self._seq,
                 "latest": (
                     {
                         "protocol": latest.protocol,
@@ -172,3 +178,29 @@ class DvTracker:
     def log_entries(self) -> list[DvLogEntry]:
         with self._lock:
             return list(self._entries)
+
+    def query_log(
+        self,
+        *,
+        protocol: str | None = None,
+        since: int | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            cur_seq = self._seq
+            items = list(self._entries)
+        oldest_seq = items[-1].seq if items else cur_seq
+        truncated = bool(since is not None and items and since < oldest_seq - 1)
+        if protocol:
+            want = protocol.strip().upper().replace("-", "")
+            items = [e for e in items if e.protocol.upper().replace("-", "") == want]
+        if since is not None:
+            items = [e for e in items if e.seq > since]
+        if limit is not None and limit >= 0:
+            items = items[:limit]
+        return {
+            "seq": cur_seq,
+            "count": len(items),
+            "truncated": truncated,
+            "entries": [e.to_dict() for e in items],
+        }
